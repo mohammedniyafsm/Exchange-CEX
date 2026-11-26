@@ -1,0 +1,11 @@
+node_modules
+**/node_modules
+.turbo
+**/.turbo
+**/dist
+**/.env
+.git
+.gitignore
+*.tsbuildinfo
+**/*.tsbuildinfo
+apps/engine/snapshot.json
