@@ -75,4 +75,6 @@ model Trade {
   sellOrder  Order  @relation("SellOrderTrades", fields: [sellOrderId], references: [id])
   buyer      User   @relation("BuyerTrades", fields: [buyUserId], references: [id])
   seller     User   @relation("SellerTrades", fields: [sellUserId], references: [id])
+
+  @@unique([market, tradeId])
 }
