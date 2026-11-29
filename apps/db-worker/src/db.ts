@@ -38,8 +38,12 @@ export async function DBQuery(data: any) {
                     console.error("Error while saving Trade to TimescaleDB", error);
                 }
 
-                const res = await prisma.trade.create({
-                    data: {
+                const deterministicTradeId = `${data.data.market}:${Number(data.data.tradeId)}`;
+                const res = await prisma.trade.upsert({
+                    where: { id: deterministicTradeId },
+                    update: {},
+                    create: {
+                        id: deterministicTradeId,
                         tradeId: Number(data.data.tradeId),
                         market: data.data.market,
                         price: Number(data.data.price),
@@ -49,7 +53,6 @@ export async function DBQuery(data: any) {
                         buyUserId: data.data.buyUserId,
                         sellUserId: data.data.sellUserId,
                         createdAt: new Date(data.data.timestamp),
-                        // no "id" here — Trade.id uses @default(uuid()), Postgres generates it
                     }
                 });
                 console.log(res)
