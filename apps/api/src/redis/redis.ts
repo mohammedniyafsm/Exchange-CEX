@@ -1,9 +1,12 @@
 import { createClient, type RedisClientType } from "redis";
 import { v4 as uuidv4 } from "uuid";
 
+const ORDERS_STREAM = process.env.ORDERS_STREAM || "orders:stream";
+
 export class RedisManager {
   private publisher: RedisClientType;
   private client: RedisClientType;
+  private connectPromise: Promise<void>;
   private static instance: RedisManager;
 
   constructor() {
@@ -11,11 +14,13 @@ export class RedisManager {
     this.client = createClient({
       url: redisUrl,
     });
-    this.client.connect();
     this.publisher = createClient({
       url: redisUrl,
     });
-    this.publisher.connect();
+    this.connectPromise = Promise.all([
+      this.client.connect(),
+      this.publisher.connect(),
+    ]).then(() => undefined);
   }
 
   public static getInstance() {
@@ -26,7 +31,7 @@ export class RedisManager {
     return this.instance;
   }
 
-  //Pub/sub send with clientId and subribe to that clientId event 
+  // Pub/sub send with clientId, subscribe to that clientId event, and append to Redis Stream
   public sendAndWait(message: unknown, timeoutMs = 5_000): Promise<unknown> {
     return new Promise((resolve, reject) => {
       const id = this.getRandomId();
@@ -43,17 +48,25 @@ export class RedisManager {
         reject(error);
       };
 
-      void this.client.subscribe(id, (payload: string) => {
-        if (settled) return;
-        try {
-          const response = JSON.parse(payload);
-          settled = true;
-          cleanup();
-          resolve(response);
-        } catch (error) {
-          fail(error);
-        }
-      }).then(() => this.publisher.lPush("messages", JSON.stringify({ clientId: id, message })))
+      void this.connectPromise
+        .then(() =>
+          this.client.subscribe(id, (payload: string) => {
+            if (settled) return;
+            try {
+              const response = JSON.parse(payload);
+              settled = true;
+              cleanup();
+              resolve(response);
+            } catch (error) {
+              fail(error);
+            }
+          }),
+        )
+        .then(() =>
+          this.publisher.xAdd(ORDERS_STREAM, "*", {
+            payload: JSON.stringify({ clientId: id, message }),
+          }),
+        )
         .catch(fail);
     });
   }
