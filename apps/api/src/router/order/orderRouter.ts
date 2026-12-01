@@ -13,17 +13,42 @@ OrderRouter.get("/", async (req: AuthRequest, res: Response) => {
     const orders = await prisma.order.findMany({
       where: { userId: req.userId! },
       orderBy: { createdAt: "desc" },
-      take: 100
+      take: 100,
+      include: {
+        buyTrades: {
+          orderBy: { createdAt: "asc" },
+          select: { id: true, tradeId: true, price: true, quantity: true, createdAt: true }
+        },
+        sellTrades: {
+          orderBy: { createdAt: "asc" },
+          select: { id: true, tradeId: true, price: true, quantity: true, createdAt: true }
+        }
+      }
     });
 
     res.json({
       success: true,
-      orders: orders.map((order) => ({
-        ...order,
-        price: Number(order.price),
-        quantity: Number(order.quantity),
-        filled: Number(order.filled)
-      }))
+      orders: orders.map((order) => {
+        const orderTrades = (order.side === "BUY" ? order.buyTrades : order.sellTrades).map((trade) => ({
+          id: trade.id,
+          tradeId: trade.tradeId,
+          price: Number(trade.price),
+          quantity: Number(trade.quantity),
+          createdAt: trade.createdAt
+        }));
+        return {
+          id: order.id,
+          userId: order.userId,
+          market: order.market,
+          side: order.side,
+          price: Number(order.price),
+          quantity: Number(order.quantity),
+          filled: Number(order.filled),
+          status: order.status,
+          createdAt: order.createdAt,
+          trades: orderTrades
+        };
+      })
     });
   } catch (error) {
     console.error("Failed to retrieve user orders", error);
