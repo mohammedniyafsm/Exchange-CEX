@@ -1,4 +1,4 @@
-import { prisma } from "@repo/db";
+import { prisma, queryTimescaleCandles } from "@repo/db";
 import { Router, type Router as RouterType } from "express";
 
 const MarketRouter: RouterType = Router();
@@ -22,41 +22,59 @@ MarketRouter.get("/:market/candles", async (req, res) => {
   }
 
   try {
-    const bucket = intervalBuckets[interval];
-    const candles = await prisma.$queryRaw<Array<{
+    const bucket = intervalBuckets[interval]!;
+    let candles: Array<{
       time: Date;
       open: number;
       high: number;
       low: number;
       close: number;
       volume: number;
-    }>>`
-      WITH binned_trades AS (
+    }> | null = null;
+
+    try {
+      candles = await queryTimescaleCandles(market, bucket, limit);
+    } catch (timescaleError) {
+      console.warn("TimescaleDB candle query failed, falling back to Postgres", timescaleError);
+      candles = null;
+    }
+
+    if (!candles || candles.length === 0) {
+      candles = await prisma.$queryRaw<Array<{
+        time: Date;
+        open: number;
+        high: number;
+        low: number;
+        close: number;
+        volume: number;
+      }>>`
+        WITH binned_trades AS (
+          SELECT
+            date_bin(${bucket}::interval, "createdAt", TIMESTAMP '2000-01-01') AS bucket_time,
+            price,
+            quantity,
+            "createdAt"
+          FROM "Trade"
+          WHERE market = ${market}
+        )
         SELECT
-          date_bin(${bucket}::interval, "createdAt", TIMESTAMP '2000-01-01') AS bucket_time,
-          price,
-          quantity,
-          "createdAt"
-        FROM "Trade"
-        WHERE market = ${market}
-      )
-      SELECT
-        bucket_time AS time,
-        (array_agg(price ORDER BY "createdAt" ASC))[1] AS open,
-        MAX(price) AS high,
-        MIN(price) AS low,
-        (array_agg(price ORDER BY "createdAt" DESC))[1] AS close,
-        SUM(quantity) AS volume
-      FROM binned_trades
-      GROUP BY bucket_time
-      ORDER BY bucket_time DESC
-      LIMIT ${limit}
-    `;
+          bucket_time AS time,
+          (array_agg(price ORDER BY "createdAt" ASC))[1] AS open,
+          MAX(price) AS high,
+          MIN(price) AS low,
+          (array_agg(price ORDER BY "createdAt" DESC))[1] AS close,
+          SUM(quantity) AS volume
+        FROM binned_trades
+        GROUP BY bucket_time
+        ORDER BY bucket_time DESC
+        LIMIT ${limit}
+      `;
+    }
 
     res.json({
       success: true,
       candles: candles.reverse().map((candle) => ({
-        t: candle.time.getTime(),
+        t: new Date(candle.time).getTime(),
         open: Number(candle.open),
         high: Number(candle.high),
         low: Number(candle.low),
