@@ -63,73 +63,68 @@ export class orderBook {
     }
 
     createOrder(order: Order) {
-        try {
-            if (order.side === "BUY") {
-                this.logMatchingSide(order, "before");
-                const { fills, executed } = this.matchBuys(order);
-                order.filled = executed;
-                this.logMatchingSide(order, "after");
+        const EPSILON = 1e-9;
+        if (order.side === "BUY") {
+            this.logMatchingSide(order, "before");
+            const { fills, executed } = this.matchBuys(order);
+            order.filled = executed;
+            this.logMatchingSide(order, "after");
 
-                if (order.quantity === executed) {
-                    console.log("[ORDERBOOK][CREATE_ORDER] Fully matched", {
-                        orderId: order.orderId,
-                        executed,
-                        fillCount: fills.length,
-                    });
-                    return ({
-                        fills,
-                        executed
-                    })
-                }
-
-                console.log("[ORDERBOOK][CREATE_ORDER] Resting on bids", {
+            if (order.quantity - executed <= EPSILON) {
+                console.log("[ORDERBOOK][CREATE_ORDER] Fully matched", {
                     orderId: order.orderId,
                     executed,
-                    remaining: order.quantity - executed,
+                    fillCount: fills.length,
                 });
-                this.bids.push(order);
-                this.bids.sort((a, b) => b.price - a.price);
                 return ({
                     fills,
-                    executed,
+                    executed
                 })
             }
-            else if (order.side === "SELL") {
-                this.logMatchingSide(order, "before");
-                const { fills, executed } = this.matchSells(order);
-                order.filled = executed;
-                this.logMatchingSide(order, "after");
 
-                if (order.quantity === executed) {
-                    console.log("[ORDERBOOK][CREATE_ORDER] Fully matched", {
-                        orderId: order.orderId,
-                        executed,
-                        fillCount: fills.length,
-                    });
-                    return ({
-                        fills,
-                        executed
-                    })
-                }
-
-                console.log("[ORDERBOOK][CREATE_ORDER] Resting on asks", {
-                    orderId: order.orderId,
-                    executed,
-                    remaining: order.quantity - executed,
-                });
-                this.asks.push(order);
-                this.asks.sort((a, b) => a.price - b.price);
-                return ({
-                    fills,
-                    executed,
-                })
-
-            }
-        } catch (error) {
-            console.error("[ORDERBOOK][CREATE_ORDER] Failed", error);
-            console.log("");
-            return;
+            console.log("[ORDERBOOK][CREATE_ORDER] Resting on bids", {
+                orderId: order.orderId,
+                executed,
+                remaining: order.quantity - executed,
+            });
+            this.bids.push(order);
+            this.bids.sort((a, b) => b.price - a.price);
+            return ({
+                fills,
+                executed,
+            })
         }
+        else if (order.side === "SELL") {
+            this.logMatchingSide(order, "before");
+            const { fills, executed } = this.matchSells(order);
+            order.filled = executed;
+            this.logMatchingSide(order, "after");
+
+            if (order.quantity - executed <= EPSILON) {
+                console.log("[ORDERBOOK][CREATE_ORDER] Fully matched", {
+                    orderId: order.orderId,
+                    executed,
+                    fillCount: fills.length,
+                });
+                return ({
+                    fills,
+                    executed
+                })
+            }
+
+            console.log("[ORDERBOOK][CREATE_ORDER] Resting on asks", {
+                orderId: order.orderId,
+                executed,
+                remaining: order.quantity - executed,
+            });
+            this.asks.push(order);
+            this.asks.sort((a, b) => a.price - b.price);
+            return ({
+                fills,
+                executed,
+            })
+        }
+        throw new Error(`Unsupported order side: ${String(order.side)}`);
     }
 
     matchBuys(order: Order) {
@@ -147,10 +142,14 @@ export class orderBook {
             }
 
             const remainingAskQuantity = ask.quantity - ask.filled;
-            if (executed < remainingToExecute) {
+            if (executed >= remainingToExecute - 1e-9) {
+                break;
+            }
+            if (remainingAskQuantity > 0) {
                 let filledQty = Math.min(remainingToExecute - executed, remainingAskQuantity);
                 executed += filledQty;
                 ask.filled += filledQty;
+                this.currentPrice = ask.price;
                 touchedCount++;
                 fills.push({
                     price: ask.price,
@@ -168,7 +167,7 @@ export class orderBook {
 
         for (let i = 0; i < touchedCount; i++) {
             let ask = this.asks[i]!;
-            if (ask.filled === ask.quantity) {
+            if (ask.quantity - ask.filled <= 1e-9) {
                 this.asks.splice(i, 1);
                 i--;
                 touchedCount--;
@@ -192,10 +191,14 @@ export class orderBook {
             }
 
             const remainingBidQuantity = bid.quantity - bid.filled;
-            if (executed < remainingToExecute) {
+            if (executed >= remainingToExecute - 1e-9) {
+                break;
+            }
+            if (remainingBidQuantity > 0) {
                 let filledQty = Math.min(remainingToExecute - executed, remainingBidQuantity);
                 executed += filledQty;
                 bid.filled += filledQty;
+                this.currentPrice = bid.price;
                 touchedCount++;
 
                 fills.push({
@@ -215,7 +218,7 @@ export class orderBook {
 
         for (let i = 0; i < touchedCount; i++) {
             let bid = this.bids[i];
-            if (bid?.filled === bid?.quantity) {
+            if (bid && bid.quantity - bid.filled <= 1e-9) {
                 this.bids.splice(i, 1);
                 i--;
                 touchedCount--;
