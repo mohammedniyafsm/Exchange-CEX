@@ -5,6 +5,7 @@ import { RedisManager } from "../redis/redis.js";
 import { orderBook, type Order, type Side } from "./orderbook.js";
 import { randomUUID } from "crypto";
 import type { OrderMessage } from "../index.js";
+import { WriteAheadLog, type WalEntry } from "../wal/wal.js";
 
 
 type UserBalance = {
@@ -21,8 +22,22 @@ export class MatchEngine {
     private orderBooks: any = [];
     private balance: Map<string, UserBalance> = new Map();
     private hasSnapshot = false;
+    private walSeq = 0;
+    private lastStreamId = "";
+    private isReplaying = false;
+    private readonly appliedStreamIds: Set<string>;
     private readonly depthStreamId = randomUUID();
     private readonly snapshotPath = resolve(process.env.SNAPSHOT_PATH ?? "./snapshot.json");
+    private readonly walPath = resolve(process.env.WAL_PATH ?? resolve(dirname(this.snapshotPath), "wal.jsonl"));
+    private readonly wal: WriteAheadLog;
+
+    private static readonly MUTATING_TYPES = new Set([
+        "CREATE_ORDER",
+        "CANCEL_ORDER",
+        "CLAIM_BALANCE",
+        "DEPOSIT",
+        "WITHDRAW",
+    ]);
 
     static async create() {
         const engine = new MatchEngine();
@@ -33,6 +48,7 @@ export class MatchEngine {
             ]);
             engine.saveSnapshot();
         }
+        engine.replayWal();
         return engine;
     }
 
@@ -47,6 +63,8 @@ export class MatchEngine {
         if (snapshot) {
             this.hasSnapshot = true;
             const snapShotJson = JSON.parse(snapshot.toString());
+            this.walSeq = typeof snapShotJson.walSeq === "number" ? snapShotJson.walSeq : 0;
+            this.lastStreamId = typeof snapShotJson.lastStreamId === "string" ? snapShotJson.lastStreamId : "";
             this.orderBooks = snapShotJson.orderbooks.map((o: any) =>
                 new orderBook(o.baseAsset, o.asks, o.bids, o.lastTradeId, o.currentPrice, o.quoteAsset ?? "USDC", o.depthSequence ?? 0)
             );
@@ -54,6 +72,74 @@ export class MatchEngine {
         } else {
             this.orderBooks = [new orderBook("SOL", [], [], 0, 0)];
         }
+
+        this.wal = new WriteAheadLog(this.walPath, this.walSeq);
+        this.appliedStreamIds = this.wal.getAllStreamIds();
+    }
+
+    isMutatingMessage(type: string): boolean {
+        return MatchEngine.MUTATING_TYPES.has(type);
+    }
+
+    hasAppliedStream(streamId: string): boolean {
+        return this.appliedStreamIds.has(streamId) || (this.lastStreamId !== "" && streamId === this.lastStreamId);
+    }
+
+    appendToWal(streamId: string, clientId: string, message: { type: string; data: any }): WalEntry {
+        const normalizedMessage = message.type === "CREATE_ORDER"
+            ? {
+                ...message,
+                data: {
+                    ...message.data,
+                    orderId: message.data?.orderId ?? randomUUID(),
+                },
+            }
+            : message;
+        const entry = this.wal.append({
+            streamId,
+            orderId: normalizedMessage.data?.orderId,
+            timestamp: Date.now(),
+            clientId,
+            message: normalizedMessage,
+        });
+        this.appliedStreamIds.add(streamId);
+        return entry;
+    }
+
+    commitWalProgress(seq: number, streamId: string) {
+        if (seq > this.walSeq) {
+            this.walSeq = seq;
+        }
+        if (streamId) {
+            this.lastStreamId = streamId;
+            this.appliedStreamIds.add(streamId);
+        }
+        this.saveSnapshot();
+    }
+
+    private replayWal() {
+        const pending = this.wal.readAfter(this.walSeq);
+        if (pending.length === 0) return;
+
+        console.log(`[ENGINE][WAL] Replaying ${pending.length} uncommitted WAL entries after seq=${this.walSeq}`);
+        this.isReplaying = true;
+        try {
+            for (const entry of pending) {
+                try {
+                    this.process({ clientId: entry.clientId, message: entry.message });
+                } catch (error) {
+                    console.error(`[ENGINE][WAL] Replay error at seq=${entry.seq}`, error);
+                }
+                this.walSeq = entry.seq;
+                if (entry.streamId) {
+                    this.lastStreamId = entry.streamId;
+                    this.appliedStreamIds.add(entry.streamId);
+                }
+            }
+        } finally {
+            this.isReplaying = false;
+        }
+        this.saveSnapshot();
     }
 
     private async loadBalancesFromDb() {
@@ -109,7 +195,7 @@ export class MatchEngine {
 
             case "CREATE_ORDER":
                 try {
-                    const { userId, price, quantity, side, market }: OrderMessage = message.data;
+                    const { userId, price, quantity, side, market, orderId }: OrderMessage = message.data;
                     console.log("[ENGINE][CREATE_ORDER] Received", {
                         userId,
                         market,
@@ -118,31 +204,35 @@ export class MatchEngine {
                         quantity: Number(quantity),
                     });
 
-                    const { executed, fills, orderId } = this.createOrder({ userId, price, quantity, market, side });
+                    const { executed, fills, orderId: createdOrderId } = this.createOrder({ userId, price, quantity, market, side, ...(orderId ? { orderId } : {}) });
                     console.log("[ENGINE][CREATE_ORDER] Result", {
-                        orderId,
+                        orderId: createdOrderId,
                         executed,
                         remaining: Number(quantity) - executed,
                         fillCount: fills.length,
                     });
                     console.log("\n");
-                    RedisManager.getInstance().sendResult(clientId, {
-                        type: "ORDER_PLACED",
-                        payload: {
-                            orderId,
-                            executed,
-                            fills
-                        }
-                    })
+                    if (!this.isReplaying) {
+                        void RedisManager.getInstance().sendResult(clientId, {
+                            type: "ORDER_PLACED",
+                            payload: {
+                                orderId: createdOrderId,
+                                executed,
+                                fills
+                            }
+                        });
+                    }
                 } catch (error) {
                     console.error("[ENGINE][CREATE_ORDER] Failed", error);
                     console.log("");
-                    RedisManager.getInstance().sendResult(clientId, {
-                        type: "ORDER_REJECTED",
-                        payload: {
-                            message: error instanceof Error ? error.message : "Order rejected"
-                        }
-                    })
+                    if (!this.isReplaying) {
+                        void RedisManager.getInstance().sendResult(clientId, {
+                            type: "ORDER_REJECTED",
+                            payload: {
+                                message: error instanceof Error ? error.message : "Order rejected"
+                            }
+                        });
+                    }
                 }
                 break;
 
@@ -186,29 +276,37 @@ export class MatchEngine {
                             leftQuantity;
                         this.balance.get(order.userId)![baseAsset]!.locked -= leftQuantity;
                     }
-                    RedisManager.getInstance().sendResult(clientId, {
-                        type: "ORDER_CANCELLED",
-                        payload: { orderId, executedQty: 0, remainingQty: 0 },
-                    });
-                    this.pushBalancesToDb([order.userId]);
-                    this.pushOrderToDb({
-                        orderId: order.orderId,
-                        userId: order.userId,
-                        market: cancelMarket,
-                        side: order.side,
-                        price: order.price,
-                        quantity: order.quantity,
-                        filled: order.filled,
-                        status: "CANCELLED",
-                    });
-                    this.publishDepth(cancelOrderbook);
-                    this.saveSnapshot();
+                    if (!this.isReplaying) {
+                        void RedisManager.getInstance().sendResult(clientId, {
+                            type: "ORDER_CANCELLED",
+                            payload: {
+                                orderId,
+                                executedQty: order.filled,
+                                remainingQty: order.quantity - order.filled,
+                            },
+                        });
+                        this.pushBalancesToDb([order.userId]);
+                        this.pushOrderToDb({
+                            orderId: order.orderId,
+                            userId: order.userId,
+                            market: cancelMarket,
+                            side: order.side,
+                            price: order.price,
+                            quantity: order.quantity,
+                            filled: order.filled,
+                            status: "CANCELLED",
+                        });
+                        this.publishDepth(cancelOrderbook);
+                        this.saveSnapshot();
+                    }
                 } catch (error) {
                     console.error("Error while cancelling order:", error);
-                    RedisManager.getInstance().sendResult(clientId, {
-                        type: "ORDER_CANCEL_FAILED",
-                        payload: { message: error instanceof Error ? error.message : "Unable to cancel order" },
-                    });
+                    if (!this.isReplaying) {
+                        void RedisManager.getInstance().sendResult(clientId, {
+                            type: "ORDER_CANCEL_FAILED",
+                            payload: { message: error instanceof Error ? error.message : "Unable to cancel order" },
+                        });
+                    }
                 }
                 break;
 
@@ -254,17 +352,21 @@ export class MatchEngine {
                         message.data.asset,
                         Number(message.data.amount),
                     );
-                    this.pushBalancesToDb([message.data.userId]);
-                    RedisManager.getInstance().sendResult(clientId, {
-                        type: "BALANCES",
-                        payload: this.getBalancesPayload(message.data.userId),
-                    });
+                    if (!this.isReplaying) {
+                        this.pushBalancesToDb([message.data.userId]);
+                        void RedisManager.getInstance().sendResult(clientId, {
+                            type: "BALANCES",
+                            payload: this.getBalancesPayload(message.data.userId),
+                        });
+                    }
                 } catch (e) {
                     console.log(e);
-                    RedisManager.getInstance().sendResult(clientId, {
-                        type: "BALANCES",
-                        payload: { balances: [] },
-                    });
+                    if (!this.isReplaying) {
+                        void RedisManager.getInstance().sendResult(clientId, {
+                            type: "BALANCES",
+                            payload: { balances: [] },
+                        });
+                    }
                 }
                 break;
 
@@ -272,27 +374,31 @@ export class MatchEngine {
                 try {
                     const { userId, asset, amount } = message.data;
                     this.deposit(userId, asset, amount);
-                    this.pushBalancesToDb([userId]);
-                    RedisManager.getInstance().sendResult(clientId, {
-                        type: "DEPOSIT_COMPLETED",
-                        payload: { userId, asset, amount: Number(amount) },
-                    });
+                    if (!this.isReplaying) {
+                        this.pushBalancesToDb([userId]);
+                        void RedisManager.getInstance().sendResult(clientId, {
+                            type: "DEPOSIT_COMPLETED",
+                            payload: { userId, asset, amount: Number(amount) },
+                        });
+                    }
                 } catch (error) {
-                    RedisManager.getInstance().sendResult(clientId, {
-                        type: "DEPOSIT_FAILED",
-                        payload: { message: error instanceof Error ? error.message : "Deposit failed" },
-                    });
+                    if (!this.isReplaying) {
+                        void RedisManager.getInstance().sendResult(clientId, {
+                            type: "DEPOSIT_FAILED",
+                            payload: { message: error instanceof Error ? error.message : "Deposit failed" },
+                        });
+                    }
                 }
                 break;
 
             case "GET_OPEN_ORDERS":
                 try {
                     const openOrderbook = this.orderBooks.find(
-                        (o: any) => o.ticker() === message.data.market,
+                        (o: any) => o.getTicker() === message.data.market,
                     );
                     const openOrders =
                         openOrderbook?.getOpenOrders(message.data.userId) ?? [];
-                    RedisManager.getInstance().sendResult(clientId, {
+                    void RedisManager.getInstance().sendResult(clientId, {
                         type: "OPEN_ORDERS",
                         payload: openOrders.map((o: any) => ({
                             orderId: o.orderId,
@@ -305,6 +411,10 @@ export class MatchEngine {
                     });
                 } catch (e) {
                     console.log(e);
+                    void RedisManager.getInstance().sendResult(clientId, {
+                        type: "OPEN_ORDERS",
+                        payload: [],
+                    });
                 }
                 break;
 
@@ -312,22 +422,42 @@ export class MatchEngine {
                 try {
                     const { userId, asset, amount } = message.data;
                     this.withdraw(userId, asset, amount);
-                    this.pushBalancesToDb([userId]);
-                    RedisManager.getInstance().sendResult(clientId, {
-                        type: "WITHDRAW_COMPLETED",
-                        payload: { userId, asset, amount: Number(amount) },
-                    });
+                    if (!this.isReplaying) {
+                        this.pushBalancesToDb([userId]);
+                        void RedisManager.getInstance().sendResult(clientId, {
+                            type: "WITHDRAW_COMPLETED",
+                            payload: { userId, asset, amount: Number(amount) },
+                        });
+                    }
                 } catch (error) {
-                    RedisManager.getInstance().sendResult(clientId, {
-                        type: "WITHDRAW_FAILED",
-                        payload: { message: error instanceof Error ? error.message : "Withdrawal failed" },
+                    if (!this.isReplaying) {
+                        void RedisManager.getInstance().sendResult(clientId, {
+                            type: "WITHDRAW_FAILED",
+                            payload: { message: error instanceof Error ? error.message : "Withdrawal failed" },
+                        });
+                    }
+                }
+                break;
+
+            default:
+                console.warn("[ENGINE] Unknown message type:", message.type);
+                if (!this.isReplaying && clientId) {
+                    void RedisManager.getInstance().sendResult(clientId, {
+                        type: "UNKNOWN_MESSAGE_TYPE",
+                        payload: { message: `Unsupported message type: ${String(message.type)}` },
                     });
                 }
                 break;
         }
     }
 
-    createOrder({ userId, price, quantity, market, side }: OrderMessage) {
+    createOrder({ userId, price, quantity, market, side, orderId: providedOrderId }: OrderMessage & { orderId?: string }) {
+        const numericPrice = Number(price);
+        const numericQuantity = Number(quantity);
+        if (!Number.isFinite(numericPrice) || numericPrice <= 0 || !Number.isFinite(numericQuantity) || numericQuantity <= 0) {
+            throw new Error("Order price and quantity must be positive finite numbers");
+        }
+
         const orderbook = this.orderBooks.find((o: any) => o.getTicker() === market);
         const baseAsset = market.split("_")[0]!;
         const quoteAsset = market.split("_")[1]!;
@@ -335,11 +465,11 @@ export class MatchEngine {
             throw new Error("No orderbook found");
         }
 
-        const orderId = randomUUID();
+        const orderId = providedOrderId ?? randomUUID();
         const order: Order = {
             orderId,
-            quantity: Number(quantity),
-            price: Number(price),
+            quantity: numericQuantity,
+            price: numericPrice,
             side,
             userId,
             filled: 0,
@@ -347,49 +477,72 @@ export class MatchEngine {
 
         console.log("[ENGINE][CREATE_ORDER] Funds locked", {
             orderId,
-            amount: side === "BUY" ? Number(price) * Number(quantity) : Number(quantity),
+            amount: side === "BUY" ? numericPrice * numericQuantity : numericQuantity,
             asset: side === "BUY" ? quoteAsset : baseAsset,
         });
-        this.checkAndUpdateFund(userId, baseAsset, quoteAsset, price, quantity, side);
+        this.checkAndUpdateFund(userId, baseAsset, quoteAsset, numericPrice, numericQuantity, side);
 
-        console.log(`[ENGINE][CREATE_ORDER] Matching ${side} ${orderId}`);
-        const { fills, executed } = orderbook.createOrder(order);
-        this.updateFunds(userId, baseAsset, quoteAsset, side, fills, executed);
-        this.refundBuyPriceDifference(userId, quoteAsset, price, executed, fills);
-
-        // Publish the latest balances for the incoming user and every matched counterparty.
-        this.pushBalancesToDb([
-            userId,
-            ...fills.map((fill: any) => fill.otherUserId),
-        ]);
-
-        for (const fill of fills) {
-            const { marketOrderId, otherUserId, otherOrderSide, otherOrderPrice, otherOrderQuantity, otherOrderFilled } = fill;
-
-            this.pushOrderToDb({
-                orderId: marketOrderId,
-                userId: otherUserId,
-                market,
-                side: otherOrderSide,
-                price: otherOrderPrice,
-                quantity: otherOrderQuantity,
-                filled: otherOrderFilled,
-            });
+        let fills: any[];
+        let executed: number;
+        try {
+            console.log(`[ENGINE][CREATE_ORDER] Matching ${side} ${orderId}`);
+            const matchResult = orderbook.createOrder(order);
+            fills = matchResult.fills;
+            executed = matchResult.executed;
+        } catch (error) {
+            // Roll back locked funds if matching fails before settlement.
+            const userBalance = this.balance.get(userId);
+            if (userBalance) {
+                if (side === "BUY" && userBalance[quoteAsset]) {
+                    const lockedAmount = numericPrice * numericQuantity;
+                    userBalance[quoteAsset].available += lockedAmount;
+                    userBalance[quoteAsset].locked -= lockedAmount;
+                } else if (side === "SELL" && userBalance[baseAsset]) {
+                    userBalance[baseAsset].available += numericQuantity;
+                    userBalance[baseAsset].locked -= numericQuantity;
+                }
+            }
+            throw error;
         }
 
-        this.pushOrderToDb({
-            orderId: order.orderId,
-            userId,
-            market,
-            side,
-            price: Number(price),
-            quantity: Number(quantity),
-            filled: executed,
-        });
+        this.updateFunds(userId, baseAsset, quoteAsset, side, fills, executed);
+        this.refundBuyPriceDifference(userId, quoteAsset, numericPrice, executed, fills);
 
-        this.createDbTrades(fills, market, userId, order.orderId, side);
-        this.publishDepth(orderbook);
-        this.saveSnapshot();
+        if (!this.isReplaying) {
+            // Publish the latest balances for the incoming user and every matched counterparty.
+            this.pushBalancesToDb([
+                userId,
+                ...fills.map((fill: any) => fill.otherUserId),
+            ]);
+
+            for (const fill of fills) {
+                const { marketOrderId, otherUserId, otherOrderSide, otherOrderPrice, otherOrderQuantity, otherOrderFilled } = fill;
+
+                this.pushOrderToDb({
+                    orderId: marketOrderId,
+                    userId: otherUserId,
+                    market,
+                    side: otherOrderSide,
+                    price: otherOrderPrice,
+                    quantity: otherOrderQuantity,
+                    filled: otherOrderFilled,
+                });
+            }
+
+            this.pushOrderToDb({
+                orderId: order.orderId,
+                userId,
+                market,
+                side,
+                price: numericPrice,
+                quantity: numericQuantity,
+                filled: executed,
+            });
+
+            this.createDbTrades(fills, market, userId, order.orderId, side);
+            this.publishDepth(orderbook);
+            this.saveSnapshot();
+        }
 
         return { executed, fills, orderId: order.orderId };
     }
@@ -411,7 +564,9 @@ export class MatchEngine {
             }
             quoteBalance.available -= Number(quantity) * Number(price);
             quoteBalance.locked += Number(quantity) * Number(price);
-            this.pushBalancesToDb([userId]);
+            if (!this.isReplaying) {
+                this.pushBalancesToDb([userId]);
+            }
         } else {
             const baseBalance = userBalance[baseAsset];
             if (!baseBalance) {
@@ -422,35 +577,33 @@ export class MatchEngine {
             }
             baseBalance.available -= Number(quantity);
             baseBalance.locked += Number(quantity);
-            this.pushBalancesToDb([userId]);
+            if (!this.isReplaying) {
+                this.pushBalancesToDb([userId]);
+            }
         }
     }
 
     // Settle every fill by moving assets between the two matched users.
     updateFunds(userId: string, baseAsset: string, quoteAsset: string, side: string, fills: any[], executed: number) {
         for (const fill of fills) {
-            const userBal = this.balance.get(userId);
-            const otherBal = this.balance.get(fill.otherUserId);
+            this.ensureBalance(userId, baseAsset);
+            this.ensureBalance(userId, quoteAsset);
+            this.ensureBalance(fill.otherUserId, baseAsset);
+            this.ensureBalance(fill.otherUserId, quoteAsset);
 
-            if (!userBal || !otherBal) {
-                console.log(`ERROR: missing balance for ${!userBal ? userId : fill.otherUserId}`);
-                continue;
-            }
-            if (!userBal[baseAsset] || !userBal[quoteAsset] || !otherBal[baseAsset] || !otherBal[quoteAsset]) {
-                console.log("ERROR: missing asset entry in balance");
-                continue;
-            }
+            const userBal = this.balance.get(userId)!;
+            const otherBal = this.balance.get(fill.otherUserId)!;
 
             if (side === "BUY") {
-                otherBal[quoteAsset].available += fill.price * fill.quantity;
-                userBal[baseAsset].available += fill.quantity;
-                otherBal[baseAsset].locked -= fill.quantity;
-                userBal[quoteAsset].locked -= fill.price * fill.quantity;
+                otherBal[quoteAsset]!.available += fill.price * fill.quantity;
+                userBal[baseAsset]!.available += fill.quantity;
+                otherBal[baseAsset]!.locked -= fill.quantity;
+                userBal[quoteAsset]!.locked -= fill.price * fill.quantity;
             } else if (side === "SELL") {
-                otherBal[baseAsset].available += fill.quantity;
-                userBal[quoteAsset].available += fill.quantity * fill.price;
-                otherBal[quoteAsset].locked -= fill.price * fill.quantity;
-                userBal[baseAsset].locked -= fill.quantity;
+                otherBal[baseAsset]!.available += fill.quantity;
+                userBal[quoteAsset]!.available += fill.quantity * fill.price;
+                otherBal[quoteAsset]!.locked -= fill.price * fill.quantity;
+                userBal[baseAsset]!.locked -= fill.quantity;
             }
         }
     }
@@ -606,7 +759,10 @@ export class MatchEngine {
     }
 
     saveSnapshot() {
+        if (this.isReplaying) return;
         const snapshot = {
+            walSeq: this.walSeq,
+            lastStreamId: this.lastStreamId,
             orderbooks: this.orderBooks.map((o: any) => ({
                 baseAsset: o.baseAsset,
                 quoteAsset: o.quoteAsset,
