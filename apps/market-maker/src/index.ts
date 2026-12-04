@@ -18,7 +18,7 @@ const RANDOM_CANCEL_PROBABILITY = Number(process.env.RANDOM_CANCEL_PROBABILITY ?
 const MAKER_BASE_QTY = 0.5;
 const TAKER_MIN_QTY = 0.05;
 const TAKER_MAX_QTY = 0.25;
-const PRICE_TICK_SIZE = 0.01;
+const PRICE_TICK_SIZE = 1;
 
 let authToken: string | null = null;
 let currentTargetPrice = 150.0;
@@ -163,8 +163,7 @@ async function refreshPrice(): Promise<void> {
     try {
         const livePrice = await fetchLiveSolPrice();
         if (Number.isFinite(livePrice) && livePrice > 0) {
-            // Smooth target towards live price
-            currentTargetPrice = Number(livePrice.toFixed(2));
+            currentTargetPrice = Math.round(livePrice);
             console.log(`[MM] Reference ${MARKET} price: $${currentTargetPrice}`);
         }
     } catch (err) {
@@ -204,7 +203,7 @@ async function placeOrder(side: "BUY" | "SELL", price: number, quantity: number)
             {
                 market: MARKET,
                 side,
-                price: Number(price.toFixed(2)),
+                price: Math.round(price),
                 quantity: Number(quantity.toFixed(3)),
             },
             getAuthHeaders(),
@@ -228,7 +227,11 @@ function quantize(price: number): number {
 }
 
 async function tickMarket(): Promise<void> {
-    if (isTicking || !authToken) return;
+    if (isTicking) return;
+    if (!authToken) {
+        await authenticate();
+        if (!authToken) return;
+    }
     isTicking = true;
 
     try {
@@ -247,41 +250,13 @@ async function tickMarket(): Promise<void> {
                 ? (bestBid + bestAsk) / 2
                 : (bestBid ?? bestAsk ?? target);
 
-        // 1. Cancel stale / crossing orders
-        const staleAbs = (target * STALE_BPS) / 10_000;
-        const cancelPromises: Promise<void>[] = [];
-
-        for (const o of openOrders) {
-            const p = o.price;
-            const tooFar = Math.abs(p - target) > staleAbs;
-            const wrongSide =
-                (o.side === "BUY" && p >= target) || (o.side === "SELL" && p <= target);
-            if (tooFar || wrongSide || Math.random() < RANDOM_CANCEL_PROBABILITY) {
-                cancelPromises.push(cancelOrder(o.id));
-            }
-        }
-        await Promise.allSettled(cancelPromises);
-
+        // 1. Place new maker ladder orders FIRST so the order book never goes empty
+        const intTarget = Math.round(target);
         const placePromises: Promise<void>[] = [];
 
-        // 2. Taker churn (executes small trades to produce candles and live trades on UI)
-        if (bestBid !== null && bestAsk !== null && Math.random() < 0.4) {
-            const takerQty = TAKER_MIN_QTY + Math.random() * (TAKER_MAX_QTY - TAKER_MIN_QTY);
-            const side: "BUY" | "SELL" = Math.random() < 0.5 ? "BUY" : "SELL";
-            const takerPrice = side === "BUY" ? bestAsk : bestBid;
-            placePromises.push(placeOrder(side, takerPrice, takerQty));
-        }
-
-        // 3. Maker ladder around target price
-        const halfSpread = (target * LADDER_SPREAD_BPS) / 20_000;
-        const step = (target * LADDER_PER_LEVEL_BPS) / 10_000;
-
         for (let i = 1; i <= LADDER_LEVELS; i++) {
-            const jitter = 1 + (Math.random() - 0.5) * 0.05;
-            const offset = (halfSpread + step * (i - 1)) * jitter;
-
-            const bidPrice = quantize(localMid - offset);
-            const askPrice = quantize(localMid + offset);
+            const bidPrice = quantize(intTarget - i);
+            const askPrice = quantize(intTarget + i);
 
             if (bidPrice > 0 && askPrice > bidPrice) {
                 const qty = MAKER_BASE_QTY * (0.8 + Math.random() * 0.8) * (1 + i * 0.2);
@@ -291,6 +266,30 @@ async function tickMarket(): Promise<void> {
         }
 
         await Promise.allSettled(placePromises);
+
+        // 2. Taker churn (executes small trades to produce candles and live trades on UI)
+        if (bestBid !== null && bestAsk !== null && Math.random() < 0.75) {
+            const takerQty = TAKER_MIN_QTY + Math.random() * (TAKER_MAX_QTY - TAKER_MIN_QTY);
+            const side: "BUY" | "SELL" = Math.random() < 0.5 ? "BUY" : "SELL";
+            const takerPrice = Math.round(side === "BUY" ? bestAsk : bestBid);
+            await placeOrder(side, takerPrice, takerQty);
+        }
+
+        // 3. Cancel stale / crossing orders AFTER new liquidity is on the book
+        const staleAbs = Math.max(LADDER_LEVELS + 2, Math.round((intTarget * STALE_BPS) / 10_000));
+        const cancelPromises: Promise<void>[] = [];
+
+        for (const o of openOrders) {
+            const p = o.price;
+            const tooFar = Math.abs(p - target) > staleAbs;
+            const wrongSide =
+                (o.side === "BUY" && p >= target) || (o.side === "SELL" && p <= target);
+            const keepBookPopulated = openOrders.length > LADDER_LEVELS;
+            if (tooFar || wrongSide || (keepBookPopulated && Math.random() < RANDOM_CANCEL_PROBABILITY)) {
+                cancelPromises.push(cancelOrder(o.id));
+            }
+        }
+        await Promise.allSettled(cancelPromises);
     } catch (err) {
         console.error("[MM] tick error:", (err as Error).message);
     } finally {
