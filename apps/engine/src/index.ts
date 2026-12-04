@@ -4,6 +4,7 @@ import { MatchEngine } from "./trade/engine.js";
 import type { Side } from "./trade/orderbook.js";
 
 export interface OrderMessage {
+    orderId?: string,
     userId: string,
     market: string,
     side: Side,
@@ -19,16 +20,42 @@ interface Result {
     }
 }
 
+async function handleStreamItem(engine: MatchEngine, streamId: string, element: string) {
+    const redis = RedisManager.getInstance();
+    if (engine.hasAppliedStream(streamId)) {
+        await redis.ackOrder(streamId);
+        return;
+    }
+
+    const { clientId, message }: Result = JSON.parse(element);
+    if (engine.isMutatingMessage(message.type)) {
+        const walEntry = engine.appendToWal(streamId, clientId, message);
+        engine.process({ clientId, message: walEntry.message });
+        engine.commitWalProgress(walEntry.seq, streamId);
+    } else {
+        engine.process({ clientId, message });
+    }
+    await redis.ackOrder(streamId);
+}
+
 async function main() {
     const engine = await MatchEngine.create();
+    const redis = RedisManager.getInstance();
 
-    console.log("Engine consumer started, waiting for orders...");
-
+    console.log("Engine consumer started, recovering pending stream items...");
     while (true) {
-        const result = await RedisManager.getInstance().getNextOrder();
-        if (!result) continue;
-        const { clientId, message }: Result = JSON.parse(result.element);
-        engine.process({ clientId, message });
+        const pending = await redis.getPendingOrders();
+        if (pending.length === 0) break;
+        for (const item of pending) {
+            await handleStreamItem(engine, item.streamId, item.element);
+        }
+    }
+
+    console.log("Engine consumer waiting for orders on Redis Stream...");
+    while (true) {
+        const item = await redis.getNextOrder();
+        if (!item) continue;
+        await handleStreamItem(engine, item.streamId, item.element);
     }
 }
 
