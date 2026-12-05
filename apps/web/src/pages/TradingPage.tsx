@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
-  Activity,
   ArrowUpRight,
   CandlestickChart,
   ChevronDown,
@@ -9,9 +8,7 @@ import {
   CircleHelp,
   Globe,
   Home,
-  Layers3,
   LockKeyhole,
-  MoreHorizontal,
   Search,
   Settings2,
   SlidersHorizontal,
@@ -27,9 +24,17 @@ type BookRow = { price: number; size: number; total: number }
 type SidebarPanel = 'balances' | 'orders'
 const format = (value: number, digits = 2) => value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })
 const market = 'SOL_USDC'
+const intervalMsMap = {
+  '1m': 60_000,
+  '5m': 300_000,
+  '15m': 900_000,
+  '1h': 3_600_000
+} as const
+type CandleInterval = keyof typeof intervalMsMap
 type AuthUser = { id: string; email: string }
 type ApiBalance = { asset: string; available: string; locked: string }
-type ApiOrder = { id: string; market: string; side: 'BUY' | 'SELL'; price: number; quantity: number; filled: number; status: string; createdAt: string }
+type OrderTradeFill = { id: string; tradeId: number; price: number; quantity: number; createdAt: string }
+type ApiOrder = { id: string; market: string; side: 'BUY' | 'SELL'; price: number; quantity: number; filled: number; status: string; createdAt: string; trades?: OrderTradeFill[] }
 type MarketTrade = { id: number; type: 'TRADE_UPDATE'; market: string; t: number; price: number; quantity: number; side?: 'BUY' | 'SELL' }
 type DepthMessage = { type: 'DEPTH_UPDATE'; market: string; bids: { price: number; quantity: number }[]; asks: { price: number; quantity: number }[] }
 type DepthResponse = { market: string; bids: { price: number; quantity: number }[]; asks: { price: number; quantity: number }[] }
@@ -51,6 +56,8 @@ export default function TradingPage() {
   const [marketTab, setMarketTab] = useState<'Book' | 'Trades'>('Book')
   const [bookViewMode, setBookViewMode] = useState<'both' | 'asks' | 'bids'>('both')
   const [chartRange, setChartRange] = useState('All')
+  const [candleInterval, setCandleInterval] = useState<CandleInterval>('1m')
+  const [ordersTab, setOrdersTab] = useState<'open' | 'history'>('open')
   const [sidebarPanel, setSidebarPanel] = useState<SidebarPanel | null>(null)
   const [token, setToken] = useState<string | null>(() => getAccessToken())
   const [user, setUser] = useState<AuthUser | null>(null)
@@ -123,7 +130,7 @@ export default function TradingPage() {
     let active = true
     setMarketError('')
     Promise.all([
-      apiRequest<CandleResponse>(`/market/${market}/candles?interval=1h&limit=240`),
+      apiRequest<CandleResponse>(`/market/${market}/candles?interval=${candleInterval}&limit=240`),
       apiRequest<{ trades: Omit<MarketTrade, 'type' | 'side'>[] }>(`/market/${market}/trades?limit=50`),
       apiRequest<DepthResponse>(`/depth/${market}`)
     ]).then(([candleResponse, tradeResponse, depth]) => {
@@ -136,7 +143,7 @@ export default function TradingPage() {
       if (active) setMarketError(error instanceof Error ? error.message : 'Market data is unavailable')
     })
     return () => { active = false }
-  }, [])
+  }, [candleInterval])
 
   useEffect(() => {
     let stopped = false
@@ -166,7 +173,8 @@ export default function TradingPage() {
           } else if (message.type === 'TRADE_UPDATE') {
             const trade = message as MarketTrade
             setTrades((current) => [trade, ...current.filter((previous) => previous.id !== trade.id)].slice(0, 50))
-            const bucket = Math.floor(trade.t / 3_600_000) * 3_600_000
+            const bucketMs = intervalMsMap[candleInterval]
+            const bucket = Math.floor(trade.t / bucketMs) * bucketMs
             setCandles((current) => {
               const index = current.findIndex((candle) => candle.t === bucket)
               if (index < 0) {
@@ -198,7 +206,7 @@ export default function TradingPage() {
       window.clearTimeout(reconnectTimer)
       socket?.close()
     }
-  }, [])
+  }, [candleInterval])
 
   useEffect(() => {
     if (!user) {
@@ -282,10 +290,6 @@ export default function TradingPage() {
           <a className="exchange-nav-item selected" href="/trade"><CandlestickChart size={17} />Trade<ChevronDown className="nav-chevron" size={14} /></a>
           <button className={`exchange-nav-item sidebar-panel-trigger${sidebarPanel === 'balances' ? ' selected' : ''}`} type="button" aria-expanded={sidebarPanel === 'balances'} onClick={() => setSidebarPanel(sidebarPanel === 'balances' ? null : 'balances')}><WalletCards size={17} />Balance</button>
           <button className={`exchange-nav-item sidebar-panel-trigger${sidebarPanel === 'orders' ? ' selected' : ''}`} type="button" aria-expanded={sidebarPanel === 'orders'} onClick={() => setSidebarPanel(sidebarPanel === 'orders' ? null : 'orders')}><ClipboardList size={17} />Orders</button>
-          <button className="exchange-nav-item" type="button"><WalletCards size={17} />Lend</button>
-          <button className="exchange-nav-item" type="button"><Activity size={17} />BP</button>
-          <button className="exchange-nav-item" type="button"><Layers3 size={17} />Tools<ChevronDown className="nav-chevron" size={14} /></button>
-          <button className="exchange-nav-item" type="button"><MoreHorizontal size={17} />More</button>
         </nav>
         <div className="exchange-sidebar-bottom">
           <button className="exchange-nav-item collapse-item" type="button"><ChevronRight size={16} />Collapse</button>
@@ -297,7 +301,7 @@ export default function TradingPage() {
         <aside className="sidebar-detail-panel" aria-label={sidebarPanel === 'balances' ? 'Balances' : 'Orders'}>
           <header className="sidebar-detail-header">
             <div>
-              <strong>{sidebarPanel === 'balances' ? 'Balances' : 'Open Orders'}</strong>
+              <strong>{sidebarPanel === 'balances' ? 'Balances' : 'My Orders'}</strong>
               <span>{user?.email ?? 'Log in to view your account'}</span>
             </div>
             <button type="button" aria-label="Close sidebar panel" onClick={() => setSidebarPanel(null)}><X size={16} /></button>
@@ -313,12 +317,62 @@ export default function TradingPage() {
             </div>
           ) : (
             <div className="sidebar-order-list">
-              {!user ? <div className="sidebar-empty">{accountError || 'Log in to view your orders.'}</div> : openOrders.length ? openOrders.map((order) => (
-                <div className="sidebar-order-row" key={order.id}>
-                  <div><strong className={order.side === 'BUY' ? 'positive-text' : 'negative-text'}>{order.side} {order.market.replace('_', '/')}</strong><span>Limit · {order.status}</span></div>
-                  <div><strong>{format(order.quantity, 4)}</strong><span>@ {format(order.price)}</span><button type="button" onClick={() => void cancelOrder(order.id)}>Cancel</button></div>
-                </div>
-              )) : <div className="sidebar-empty">{accountError || 'No open orders.'}</div>}
+              <div className="book-tabs" style={{ marginBottom: 8 }}>
+                <button className={ordersTab === 'open' ? 'active' : ''} type="button" onClick={() => setOrdersTab('open')}>Open ({openOrders.length})</button>
+                <button className={ordersTab === 'history' ? 'active' : ''} type="button" onClick={() => setOrdersTab('history')}>Trades / History ({orders.length - openOrders.length})</button>
+              </div>
+              {(() => {
+                if (!user) return <div className="sidebar-empty">{accountError || 'Log in to view your orders.'}</div>
+                const visibleOrders = ordersTab === 'open'
+                  ? openOrders
+                  : orders.filter((order) => order.status === 'FILLED' || order.status === 'CANCELLED')
+                if (!visibleOrders.length) {
+                  return <div className="sidebar-empty">{accountError || (ordersTab === 'open' ? 'No open orders.' : 'No completed or cancelled orders.')}</div>
+                }
+                return visibleOrders.map((order) => {
+                  const fillPct = order.quantity > 0 ? Math.min(100, (order.filled / order.quantity) * 100) : 0
+                  const isOpen = order.status === 'OPEN' || order.status === 'PARTIALLY_FILLED'
+                  const fills = order.trades ?? []
+                  return (
+                    <div className="sidebar-order-row" key={order.id} style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+                        <div>
+                          <strong className={order.side === 'BUY' ? 'positive-text' : 'negative-text'}>
+                            {order.side} {order.market.replace('_', '/')}
+                          </strong>
+                          <span title={order.id}>
+                            #{order.id.slice(0, 8)} · {order.status.replace('_', ' ')}
+                          </span>
+                        </div>
+                        <div style={{ textAlign: 'right' }}>
+                          <strong>{format(order.filled, 4)} / {format(order.quantity, 4)} ({fillPct.toFixed(0)}%)</strong>
+                          <span>@ {format(order.price)}</span>
+                          {isOpen && <button type="button" onClick={() => void cancelOrder(order.id)}>Cancel</button>}
+                        </div>
+                      </div>
+                      <div style={{ height: 4, borderRadius: 999, background: 'rgba(255,255,255,0.08)', overflow: 'hidden' }}>
+                        <div
+                          style={{
+                            width: `${fillPct}%`,
+                            height: '100%',
+                            background: order.side === 'BUY' ? '#22c55e' : '#ef4444',
+                            transition: 'width 180ms ease'
+                          }}
+                        />
+                      </div>
+                      {fills.length > 0 && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 11, opacity: 0.85, paddingLeft: 6, borderLeft: '2px solid rgba(255,255,255,0.14)' }}>
+                          {fills.map((fill) => (
+                            <span key={fill.id}>
+                              Trade #{fill.tradeId}: {format(fill.quantity, 4)} SOL @ {format(fill.price)}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })
+              })()}
             </div>
           )}
         </aside>
@@ -374,7 +428,17 @@ export default function TradingPage() {
                   </div>
                 </div>
                 <div className="chart-tools">
-                  <button type="button">1h</button><span className="tool-divider" />
+                  {(['1m', '5m', '15m', '1h'] as const).map((intervalOption) => (
+                    <button
+                      key={intervalOption}
+                      type="button"
+                      className={candleInterval === intervalOption ? 'tool-accent' : ''}
+                      onClick={() => setCandleInterval(intervalOption)}
+                    >
+                      {intervalOption}
+                    </button>
+                  ))}
+                  <span className="tool-divider" />
                   <button type="button"><CandlestickChart size={15} /></button><span className="tool-divider" />
                   <button type="button"><SlidersHorizontal size={15} /> Indicators</button>
                   <button className="tool-accent" type="button">OL</button>
@@ -387,7 +451,7 @@ export default function TradingPage() {
                   <button className="reset-tool" type="button">Reset</button>
                 </div>
                 <div className="chart-body">
-                  <div className="chart-instrument-title"><span>SOL/USDC · 1h</span><i className={marketConnected ? 'is-connected' : ''} /><span>{marketConnected ? 'Live stream' : marketError || 'Connecting to market stream…'}</span>{latestCandle && <><span>O <b>{format(latestCandle.open)}</b></span><span>H <b>{format(latestCandle.high)}</b></span><span>L <b>{format(latestCandle.low)}</b></span><span>C <b>{format(latestCandle.close)}</b></span></>}</div>
+                  <div className="chart-instrument-title"><span>SOL/USDC · {candleInterval}</span><i className={marketConnected ? 'is-connected' : ''} /><span>{marketConnected ? 'Live stream' : marketError || 'Connecting to market stream…'}</span>{latestCandle && <><span>O <b>{format(latestCandle.open)}</b></span><span>H <b>{format(latestCandle.high)}</b></span><span>L <b>{format(latestCandle.low)}</b></span><span>C <b>{format(latestCandle.close)}</b></span></>}</div>
                   <MarketChart data={candles} symbol="SOL/USDC" name="Solana" height={460} chartRange={chartRange} loading={!candles.length && !marketError} live={marketConnected} />
                   <div className="chart-bottom-tools">
                     <div className="range-shortcuts">
