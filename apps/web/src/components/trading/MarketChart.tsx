@@ -47,10 +47,17 @@ export function MarketChart({ data, symbol = 'SOL/USDC', name = 'Solana', height
     () => data.filter((candle) => Number.isFinite(candle.t) && Number.isFinite(candle.open) && Number.isFinite(candle.high) && Number.isFinite(candle.low) && Number.isFinite(candle.close) && Number.isFinite(candle.volume)),
     [data],
   )
+  const prevCountRef = useRef(0)
   useEffect(() => {
     if (validData.length > 0) {
-      setVisibleBars((current) => current === 0 ? validData.length : Math.min(current, validData.length))
+      setVisibleBars((current) => {
+        if (current === 0 || current >= prevCountRef.current) {
+          return validData.length
+        }
+        return Math.min(current, validData.length)
+      })
     }
+    prevCountRef.current = validData.length
   }, [validData.length])
   const series = validData
   const presetBars = chartRange === '1d' ? 8 : chartRange === '5d' ? 40 : series.length
