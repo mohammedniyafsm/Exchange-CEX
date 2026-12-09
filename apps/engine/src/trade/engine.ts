@@ -2,10 +2,19 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { dirname, resolve } from "path";
 import { prisma } from "@repo/db";
 import { RedisManager } from "../redis/redis.js";
-import { orderBook, type Order, type Side } from "./orderbook.js";
+import { orderBook, type Order, type OrderType, type Side } from "./orderbook.js";
 import { randomUUID } from "crypto";
 import type { OrderMessage } from "../index.js";
 import { WriteAheadLog, type WalEntry } from "../wal/wal.js";
+
+export interface MarketConfig {
+    symbol: string;
+    baseAsset: string;
+    quoteAsset: string;
+    tickSize: number;
+    minQty: number;
+    active: boolean;
+}
 
 
 type UserBalance = {
@@ -20,6 +29,7 @@ type OnAvailableChange = (userId: string, asset: string, newAvailable: number) =
 
 export class MatchEngine {
     private orderBooks: any = [];
+    private marketConfigs: Map<string, MarketConfig> = new Map();
     private balance: Map<string, UserBalance> = new Map();
     private hasSnapshot = false;
     private walSeq = 0;
@@ -30,6 +40,9 @@ export class MatchEngine {
     private readonly snapshotPath = resolve(process.env.SNAPSHOT_PATH ?? "./snapshot.json");
     private readonly walPath = resolve(process.env.WAL_PATH ?? resolve(dirname(this.snapshotPath), "wal.jsonl"));
     private readonly wal: WriteAheadLog;
+    private readonly makerFeeBps = Math.max(0, Number(process.env.MAKER_FEE_BPS ?? 0));
+    private readonly takerFeeBps = Math.max(0, Number(process.env.TAKER_FEE_BPS ?? 0));
+    private static readonly WAL_COMPACT_INTERVAL = 100;
 
     private static readonly MUTATING_TYPES = new Set([
         "CREATE_ORDER",
@@ -37,6 +50,7 @@ export class MatchEngine {
         "CLAIM_BALANCE",
         "DEPOSIT",
         "WITHDRAW",
+        "CREATE_MARKET",
     ]);
 
     static async create() {
@@ -69,8 +83,42 @@ export class MatchEngine {
                 new orderBook(o.baseAsset, o.asks, o.bids, o.lastTradeId, o.currentPrice, o.quoteAsset ?? "USDC", o.depthSequence ?? 0)
             );
             this.balance = new Map(snapShotJson.balances);
+            if (Array.isArray(snapShotJson.markets)) {
+                for (const m of snapShotJson.markets as MarketConfig[]) {
+                    this.marketConfigs.set(m.symbol, m);
+                }
+            }
         } else {
-            this.orderBooks = [new orderBook("SOL", [], [], 0, 0)];
+            const defaultMarkets = (process.env.DEFAULT_MARKETS ?? "SOL_USDC,BTC_USDC,ETH_USDC")
+                .split(",")
+                .map((s) => s.trim())
+                .filter((s) => /^[A-Z0-9]+_[A-Z0-9]+$/.test(s));
+            for (const symbol of defaultMarkets) {
+                const [baseAsset, quoteAsset] = symbol.split("_") as [string, string];
+                this.orderBooks.push(new orderBook(baseAsset, [], [], 0, 0, quoteAsset));
+                this.marketConfigs.set(symbol, {
+                    symbol,
+                    baseAsset,
+                    quoteAsset,
+                    tickSize: 0.01,
+                    minQty: 0.001,
+                    active: true,
+                });
+            }
+        }
+
+        for (const book of this.orderBooks) {
+            const symbol = book.getTicker();
+            if (!this.marketConfigs.has(symbol)) {
+                this.marketConfigs.set(symbol, {
+                    symbol,
+                    baseAsset: book.baseAsset,
+                    quoteAsset: book.quoteAsset,
+                    tickSize: 0.01,
+                    minQty: 0.001,
+                    active: true,
+                });
+            }
         }
 
         this.wal = new WriteAheadLog(this.walPath, this.walSeq);
@@ -115,6 +163,14 @@ export class MatchEngine {
             this.appliedStreamIds.add(streamId);
         }
         this.saveSnapshot();
+        if (this.walSeq % MatchEngine.WAL_COMPACT_INTERVAL === 0) {
+            this.wal.compact(this.walSeq);
+        }
+    }
+
+    shutdown() {
+        this.saveSnapshot();
+        this.wal.compact(this.walSeq);
     }
 
     private replayWal() {
@@ -156,10 +212,30 @@ export class MatchEngine {
     }
 
     private async loadOpenOrdersFromDb() {
-        const orders = await prisma.order.findMany({
-            where: { status: { in: ["OPEN", "PARTIALLY_FILLED"] } },
-            orderBy: { createdAt: "asc" },
-        });
+        const [orders, maxTradesByMarket] = await Promise.all([
+            prisma.order.findMany({
+                where: { status: { in: ["OPEN", "PARTIALLY_FILLED"] } },
+                orderBy: { createdAt: "asc" },
+            }),
+            prisma.trade.groupBy({
+                by: ["market"],
+                _max: { tradeId: true },
+            }),
+        ]);
+
+        const maxTradeMap = new Map<string, number>();
+        for (const row of maxTradesByMarket) {
+            if (typeof row._max.tradeId === "number") {
+                maxTradeMap.set(row.market, row._max.tradeId + 1);
+            }
+        }
+
+        for (const book of this.orderBooks) {
+            const nextTradeId = maxTradeMap.get(book.getTicker());
+            if (typeof nextTradeId === "number" && nextTradeId > book.lastTrade) {
+                book.lastTrade = nextTradeId;
+            }
+        }
 
         for (const savedOrder of orders) {
             const [baseAsset, quoteAsset] = savedOrder.market.split("_");
@@ -169,7 +245,7 @@ export class MatchEngine {
 
             let book = this.orderBooks.find((candidate: any) => candidate.getTicker() === savedOrder.market);
             if (!book) {
-                book = new orderBook(baseAsset, [], [], 0, 0, quoteAsset);
+                book = new orderBook(baseAsset, [], [], maxTradeMap.get(savedOrder.market) ?? 0, 0, quoteAsset);
                 this.orderBooks.push(book);
             }
 
@@ -195,16 +271,25 @@ export class MatchEngine {
 
             case "CREATE_ORDER":
                 try {
-                    const { userId, price, quantity, side, market, orderId }: OrderMessage = message.data;
+                    const { userId, price, quantity, side, market, orderId, orderType }: OrderMessage = message.data;
                     console.log("[ENGINE][CREATE_ORDER] Received", {
                         userId,
                         market,
                         side,
+                        orderType: orderType ?? "LIMIT",
                         price: Number(price),
                         quantity: Number(quantity),
                     });
 
-                    const { executed, fills, orderId: createdOrderId } = this.createOrder({ userId, price, quantity, market, side, ...(orderId ? { orderId } : {}) });
+                    const { executed, fills, orderId: createdOrderId } = this.createOrder({
+                        userId,
+                        price,
+                        quantity,
+                        market,
+                        side,
+                        ...(orderId ? { orderId } : {}),
+                        ...(orderType ? { orderType } : {}),
+                    });
                     console.log("[ENGINE][CREATE_ORDER] Result", {
                         orderId: createdOrderId,
                         executed,
@@ -238,7 +323,7 @@ export class MatchEngine {
 
             case "CANCEL_ORDER":
                 try {
-                    const { orderId, market: cancelMarket } = message.data;
+                    const { orderId, market: cancelMarket, userId: requesterId } = message.data;
                     const cancelOrderbook = this.orderBooks.find(
                         (o: any) => o.getTicker() === cancelMarket,
                     );
@@ -255,6 +340,9 @@ export class MatchEngine {
                     if (!order) {
                         console.log("from cancel order 2 ");
                         throw new Error("No order found");
+                    }
+                    if (requesterId && order.userId !== requesterId) {
+                        throw new Error("Unauthorized to cancel this order");
                     }
 
                     const quoteAsset = cancelOrderbook.quoteAsset;
@@ -439,6 +527,42 @@ export class MatchEngine {
                 }
                 break;
 
+            case "CREATE_MARKET": {
+                try {
+                    const { symbol, tickSize = 0.01, minQty = 0.001 } = message.data ?? {};
+                    if (typeof symbol !== "string" || !/^[A-Z0-9]+_[A-Z0-9]+$/.test(symbol)) {
+                        throw new Error("Invalid market symbol");
+                    }
+                    const [baseAsset, quoteAsset] = symbol.split("_") as [string, string];
+                    if (!this.orderBooks.find((b: any) => b.getTicker() === symbol)) {
+                        this.orderBooks.push(new orderBook(baseAsset, [], [], 0, 0, quoteAsset));
+                    }
+                    this.marketConfigs.set(symbol, {
+                        symbol,
+                        baseAsset,
+                        quoteAsset,
+                        tickSize: Number(tickSize),
+                        minQty: Number(minQty),
+                        active: true,
+                    });
+                    if (!this.isReplaying) {
+                        this.saveSnapshot();
+                        void RedisManager.getInstance().sendResult(clientId, {
+                            type: "MARKET_CREATED",
+                            payload: this.marketConfigs.get(symbol),
+                        });
+                    }
+                } catch (error) {
+                    if (!this.isReplaying) {
+                        void RedisManager.getInstance().sendResult(clientId, {
+                            type: "MARKET_CREATE_FAILED",
+                            payload: { message: error instanceof Error ? error.message : "Failed to create market" },
+                        });
+                    }
+                }
+                break;
+            }
+
             default:
                 console.warn("[ENGINE] Unknown message type:", message.type);
                 if (!this.isReplaying && clientId) {
@@ -451,11 +575,16 @@ export class MatchEngine {
         }
     }
 
-    createOrder({ userId, price, quantity, market, side, orderId: providedOrderId }: OrderMessage & { orderId?: string }) {
-        const numericPrice = Number(price);
+    createOrder({ userId, price, quantity, market, side, orderId: providedOrderId, orderType = "LIMIT" }: OrderMessage & { orderId?: string }) {
         const numericQuantity = Number(quantity);
-        if (!Number.isFinite(numericPrice) || numericPrice <= 0 || !Number.isFinite(numericQuantity) || numericQuantity <= 0) {
-            throw new Error("Order price and quantity must be positive finite numbers");
+        const isMarketOrder = orderType === "MARKET";
+        const numericPrice = isMarketOrder ? Number(price || 0) : Number(price);
+
+        if (!Number.isFinite(numericQuantity) || numericQuantity <= 0) {
+            throw new Error("Order quantity must be a positive finite number");
+        }
+        if (!isMarketOrder && (!Number.isFinite(numericPrice) || numericPrice <= 0)) {
+            throw new Error("Order price must be a positive finite number");
         }
 
         const orderbook = this.orderBooks.find((o: any) => o.getTicker() === market);
@@ -465,48 +594,82 @@ export class MatchEngine {
             throw new Error("No orderbook found");
         }
 
+        const marketConfig = this.marketConfigs.get(market);
+        if (marketConfig && !marketConfig.active) {
+            throw new Error(`Market ${market} is currently inactive`);
+        }
+        if (marketConfig && numericQuantity < marketConfig.minQty - 1e-9) {
+            throw new Error(`Quantity below minimum lot size (${marketConfig.minQty})`);
+        }
+
+        // For MARKET BUY orders without an explicit max price, estimate reserve from best ask or worst ask.
+        let effectivePrice = numericPrice;
+        if (isMarketOrder && side === "BUY") {
+            const bestAsk = orderbook.asks[0]?.price;
+            if (!Number.isFinite(effectivePrice) || effectivePrice <= 0) {
+                if (!bestAsk) throw new Error("No liquidity available for MARKET BUY");
+                effectivePrice = orderbook.asks[orderbook.asks.length - 1]?.price ?? bestAsk;
+            }
+        }
+
         const orderId = providedOrderId ?? randomUUID();
         const order: Order = {
             orderId,
             quantity: numericQuantity,
-            price: numericPrice,
+            price: effectivePrice,
             side,
             userId,
             filled: 0,
+            orderType,
         };
 
         console.log("[ENGINE][CREATE_ORDER] Funds locked", {
             orderId,
-            amount: side === "BUY" ? numericPrice * numericQuantity : numericQuantity,
+            amount: side === "BUY" ? effectivePrice * numericQuantity : numericQuantity,
             asset: side === "BUY" ? quoteAsset : baseAsset,
         });
-        this.checkAndUpdateFund(userId, baseAsset, quoteAsset, numericPrice, numericQuantity, side);
+        this.checkAndUpdateFund(userId, baseAsset, quoteAsset, effectivePrice, numericQuantity, side);
+
+        const rollbackLockedFunds = (qtyToUnlock: number) => {
+            const userBalance = this.balance.get(userId);
+            if (!userBalance || qtyToUnlock <= 0) return;
+            if (side === "BUY" && userBalance[quoteAsset]) {
+                const lockedAmount = effectivePrice * qtyToUnlock;
+                userBalance[quoteAsset].available += lockedAmount;
+                userBalance[quoteAsset].locked -= lockedAmount;
+            } else if (side === "SELL" && userBalance[baseAsset]) {
+                userBalance[baseAsset].available += qtyToUnlock;
+                userBalance[baseAsset].locked -= qtyToUnlock;
+            }
+        };
 
         let fills: any[];
         let executed: number;
         try {
-            console.log(`[ENGINE][CREATE_ORDER] Matching ${side} ${orderId}`);
+            console.log(`[ENGINE][CREATE_ORDER] Matching ${side} ${orderType} ${orderId}`);
             const matchResult = orderbook.createOrder(order);
+            if (matchResult.rejectedReason) {
+                throw new Error(matchResult.rejectedReason);
+            }
             fills = matchResult.fills;
             executed = matchResult.executed;
         } catch (error) {
-            // Roll back locked funds if matching fails before settlement.
-            const userBalance = this.balance.get(userId);
-            if (userBalance) {
-                if (side === "BUY" && userBalance[quoteAsset]) {
-                    const lockedAmount = numericPrice * numericQuantity;
-                    userBalance[quoteAsset].available += lockedAmount;
-                    userBalance[quoteAsset].locked -= lockedAmount;
-                } else if (side === "SELL" && userBalance[baseAsset]) {
-                    userBalance[baseAsset].available += numericQuantity;
-                    userBalance[baseAsset].locked -= numericQuantity;
-                }
-            }
+            rollbackLockedFunds(numericQuantity);
             throw error;
         }
 
         this.updateFunds(userId, baseAsset, quoteAsset, side, fills, executed);
-        this.refundBuyPriceDifference(userId, quoteAsset, numericPrice, executed, fills);
+        if (side === "BUY") {
+            this.refundBuyPriceDifference(userId, quoteAsset, effectivePrice, executed, fills);
+        }
+
+        // For IOC and MARKET orders, any unfilled remainder is immediately cancelled/unlocked.
+        if (orderType === "IOC" || orderType === "MARKET") {
+            const unfilled = Math.max(0, numericQuantity - executed);
+            if (unfilled > 1e-9) {
+                rollbackLockedFunds(unfilled);
+            }
+        }
 
         if (!this.isReplaying) {
             // Publish the latest balances for the incoming user and every matched counterparty.
@@ -529,14 +692,20 @@ export class MatchEngine {
                 });
             }
 
+            const finalStatus =
+                (orderType === "IOC" || orderType === "MARKET") && executed < numericQuantity - 1e-9
+                    ? "CANCELLED"
+                    : undefined;
+
             this.pushOrderToDb({
                 orderId: order.orderId,
                 userId,
                 market,
                 side,
-                price: numericPrice,
+                price: effectivePrice,
                 quantity: numericQuantity,
                 filled: executed,
+                ...(finalStatus ? { status: finalStatus } : {}),
             });
 
             this.createDbTrades(fills, market, userId, order.orderId, side);
@@ -549,10 +718,9 @@ export class MatchEngine {
 
     // Validate available funds and move the order amount into locked balance.
     checkAndUpdateFund(userId: string, baseAsset: string, quoteAsset: string, price: number, quantity: number, side: Side) {
-        let userBalance = this.balance.get(userId);
-        if (!userBalance) {
-            throw new Error("User balance not found");
-        }
+        this.ensureBalance(userId, baseAsset);
+        this.ensureBalance(userId, quoteAsset);
+        let userBalance = this.balance.get(userId)!;
 
         if (side === "BUY") {
             const quoteBalance = userBalance[quoteAsset];
@@ -595,15 +763,41 @@ export class MatchEngine {
             const otherBal = this.balance.get(fill.otherUserId)!;
 
             if (side === "BUY") {
-                otherBal[quoteAsset]!.available += fill.price * fill.quantity;
-                userBal[baseAsset]!.available += fill.quantity;
+                const quoteVolume = fill.price * fill.quantity;
+                const takerFeeBase = (fill.quantity * this.takerFeeBps) / 10_000;
+                const makerFeeQuote = (quoteVolume * this.makerFeeBps) / 10_000;
+
+                otherBal[quoteAsset]!.available += quoteVolume - makerFeeQuote;
+                userBal[baseAsset]!.available += fill.quantity - takerFeeBase;
                 otherBal[baseAsset]!.locked -= fill.quantity;
-                userBal[quoteAsset]!.locked -= fill.price * fill.quantity;
+                userBal[quoteAsset]!.locked -= quoteVolume;
+
+                if (takerFeeBase > 0) {
+                    this.ensureBalance("__FEE_COLLECTOR__", baseAsset);
+                    this.balance.get("__FEE_COLLECTOR__")![baseAsset]!.available += takerFeeBase;
+                }
+                if (makerFeeQuote > 0) {
+                    this.ensureBalance("__FEE_COLLECTOR__", quoteAsset);
+                    this.balance.get("__FEE_COLLECTOR__")![quoteAsset]!.available += makerFeeQuote;
+                }
             } else if (side === "SELL") {
-                otherBal[baseAsset]!.available += fill.quantity;
-                userBal[quoteAsset]!.available += fill.quantity * fill.price;
-                otherBal[quoteAsset]!.locked -= fill.price * fill.quantity;
+                const quoteVolume = fill.quantity * fill.price;
+                const takerFeeQuote = (quoteVolume * this.takerFeeBps) / 10_000;
+                const makerFeeBase = (fill.quantity * this.makerFeeBps) / 10_000;
+
+                otherBal[baseAsset]!.available += fill.quantity - makerFeeBase;
+                userBal[quoteAsset]!.available += quoteVolume - takerFeeQuote;
+                otherBal[quoteAsset]!.locked -= quoteVolume;
                 userBal[baseAsset]!.locked -= fill.quantity;
+
+                if (makerFeeBase > 0) {
+                    this.ensureBalance("__FEE_COLLECTOR__", baseAsset);
+                    this.balance.get("__FEE_COLLECTOR__")![baseAsset]!.available += makerFeeBase;
+                }
+                if (takerFeeQuote > 0) {
+                    this.ensureBalance("__FEE_COLLECTOR__", quoteAsset);
+                    this.balance.get("__FEE_COLLECTOR__")![quoteAsset]!.available += takerFeeQuote;
+                }
             }
         }
     }
@@ -651,7 +845,7 @@ export class MatchEngine {
             if (!userBalance) continue;
 
             for (const [asset, balance] of Object.entries(userBalance)) {
-                RedisManager.getInstance().pushMessage({
+                void RedisManager.getInstance().pushMessage({
                     type: "BALANCE_UPDATED",
                     data: {
                         userId,
@@ -662,6 +856,11 @@ export class MatchEngine {
                     },
                 });
             }
+            void RedisManager.getInstance().publishUserEvent(`user:balances:${userId}`, {
+                type: "USER_BALANCE_UPDATE",
+                userId,
+                ...this.getBalancesPayload(userId),
+            }).catch(() => undefined);
         }
     }
 
@@ -685,7 +884,8 @@ export class MatchEngine {
         filled: number;
         status?: "OPEN" | "PARTIALLY_FILLED" | "FILLED" | "CANCELLED";
     }) {
-        RedisManager.getInstance().pushMessage({
+        const resolvedStatus = status ?? (filled === 0 ? "OPEN" : filled < quantity ? "PARTIALLY_FILLED" : "FILLED");
+        void RedisManager.getInstance().pushMessage({
             type: "ORDER_ADDED",
             data: {
                 orderId,
@@ -695,10 +895,22 @@ export class MatchEngine {
                 price,
                 quantity,
                 filled,
-                status: status ?? (filled === 0 ? "OPEN" : filled < quantity ? "PARTIALLY_FILLED" : "FILLED"),
+                status: resolvedStatus,
                 timestamp: Date.now(),
             }
         });
+        void RedisManager.getInstance().publishUserEvent(`user:orders:${userId}`, {
+            type: "USER_ORDER_UPDATE",
+            orderId,
+            userId,
+            market,
+            side,
+            price,
+            quantity,
+            filled,
+            status: resolvedStatus,
+            timestamp: Date.now(),
+        }).catch(() => undefined);
     }
 
     //create Trade match in DB
@@ -763,6 +975,7 @@ export class MatchEngine {
         const snapshot = {
             walSeq: this.walSeq,
             lastStreamId: this.lastStreamId,
+            markets: Array.from(this.marketConfigs.values()),
             orderbooks: this.orderBooks.map((o: any) => ({
                 baseAsset: o.baseAsset,
                 quoteAsset: o.quoteAsset,
