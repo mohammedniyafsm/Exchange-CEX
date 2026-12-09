@@ -78,3 +78,13 @@ model Trade {
 
   @@unique([market, tradeId])
 }
+
+model Market {
+  symbol     String   @id
+  baseAsset  String
+  quoteAsset String
+  tickSize   Float    @default(0.01)
+  minQty     Float    @default(0.001)
+  active     Boolean  @default(true)
+  createdAt  DateTime @default(now())
+}
