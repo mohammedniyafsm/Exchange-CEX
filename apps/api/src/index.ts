@@ -5,6 +5,8 @@ import DepthRouter from "./router/depth/depthRouter.js";
 import MarketRouter from "./router/market/marketRouter.js";
 import OrderRouter from "./router/order/orderRouter.js";
 import WalletRouter from "./router/wallet/wallet.js";
+import { createRateLimiter } from "./middleware/rateLimit.js";
+import { RedisManager } from "./redis/redis.js";
 
 if (!process.env.JWT_SECRET?.trim()) {
   throw new Error("JWT_SECRET is required. Configure it in apps/api/.env before starting the API.");
@@ -43,11 +45,27 @@ app.get('/', (req: Request, res: Response) => {
   }
 })
 
-app.use('/api/v1/auth', AuthRouter);
+app.get("/health", (_req: Request, res: Response) => {
+  res.json({ status: "ok", service: "api" });
+});
+
+app.get("/ready", async (_req: Request, res: Response) => {
+  const redisReady = await RedisManager.getInstance().isReady();
+  if (!redisReady) {
+    res.status(503).json({ status: "not_ready", redis: false });
+    return;
+  }
+  res.json({ status: "ready", redis: true });
+});
+
+const authLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 60 });
+const tradeLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 300 });
+
+app.use('/api/v1/auth', authLimiter, AuthRouter);
 app.use('/api/v1/depth', DepthRouter);
 app.use('/api/v1/market', MarketRouter);
-app.use('/api/v1/orders', OrderRouter);
-app.use('/api/v1/balance', WalletRouter);
+app.use('/api/v1/orders', tradeLimiter, OrderRouter);
+app.use('/api/v1/balance', tradeLimiter, WalletRouter);
 
 
 app.listen(PORT, () => {
