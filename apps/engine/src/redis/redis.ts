@@ -117,4 +117,16 @@ export class RedisManager {
             { payload: JSON.stringify(message) },
         );
     }
+
+    public async publishUserEvent(channel: string, payload: unknown): Promise<number> {
+        await this.connectPromise;
+        return await this.client.publish(channel, JSON.stringify(payload));
+    }
+
+    public async close(): Promise<void> {
+        await this.connectPromise.catch(() => undefined);
+        if (this.client.isOpen) {
+            await this.client.quit();
+        }
+    }
 }
