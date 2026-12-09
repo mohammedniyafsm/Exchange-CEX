@@ -74,4 +74,14 @@ export class RedisManager {
   public getRandomId() {
     return uuidv4();
   }
+
+  public async isReady(): Promise<boolean> {
+    try {
+      await this.connectPromise;
+      const pong = await this.publisher.ping();
+      return pong === "PONG";
+    } catch {
+      return false;
+    }
+  }
 }
