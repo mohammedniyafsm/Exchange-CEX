@@ -1,3 +1,5 @@
+export type OrderType = "LIMIT" | "MARKET" | "IOC" | "FOK" | "POST_ONLY";
+
 export interface Order {
     orderId: string,
     quantity: number;
@@ -5,6 +7,7 @@ export interface Order {
     side: Side;
     userId: string;
     filled: number,
+    orderType?: OrderType;
 }
 
 export enum Side {
@@ -62,24 +65,47 @@ export class orderBook {
         console.log("");
     }
 
-    createOrder(order: Order) {
+    createOrder(order: Order): { fills: any[]; executed: number; rejectedReason?: string } {
         const EPSILON = 1e-9;
+        const orderType: OrderType = order.orderType ?? "LIMIT";
+
+        if (orderType === "POST_ONLY") {
+            const bestOpposite = order.side === "BUY" ? this.asks[0] : this.bids[0];
+            if (bestOpposite && (order.side === "BUY" ? order.price >= bestOpposite.price : order.price <= bestOpposite.price)) {
+                return { fills: [], executed: 0, rejectedReason: "POST_ONLY_WOULD_TAKE" };
+            }
+        }
+
+        if (orderType === "FOK") {
+            const bookSide = order.side === "BUY" ? this.asks : this.bids;
+            let availableQty = 0;
+            for (const resting of bookSide) {
+                if (resting.userId === order.userId) continue;
+                if (order.side === "BUY" ? resting.price > order.price : resting.price < order.price) break;
+                availableQty += Math.max(0, resting.quantity - resting.filled);
+                if (availableQty >= order.quantity - EPSILON) break;
+            }
+            if (availableQty < order.quantity - EPSILON) {
+                return { fills: [], executed: 0, rejectedReason: "FOK_INSUFFICIENT_LIQUIDITY" };
+            }
+        }
+
+        const shouldRest = orderType === "LIMIT" || orderType === "POST_ONLY";
+
         if (order.side === "BUY") {
             this.logMatchingSide(order, "before");
-            const { fills, executed } = this.matchBuys(order);
+            const { fills, executed } = orderType === "POST_ONLY" ? { fills: [], executed: 0 } : this.matchBuys(order);
             order.filled = executed;
             this.logMatchingSide(order, "after");
 
-            if (order.quantity - executed <= EPSILON) {
-                console.log("[ORDERBOOK][CREATE_ORDER] Fully matched", {
+            if (order.quantity - executed <= EPSILON || !shouldRest) {
+                console.log("[ORDERBOOK][CREATE_ORDER] Completed", {
                     orderId: order.orderId,
+                    orderType,
                     executed,
                     fillCount: fills.length,
                 });
-                return ({
-                    fills,
-                    executed
-                })
+                return { fills, executed };
             }
 
             console.log("[ORDERBOOK][CREATE_ORDER] Resting on bids", {
@@ -89,27 +115,22 @@ export class orderBook {
             });
             this.bids.push(order);
             this.bids.sort((a, b) => b.price - a.price);
-            return ({
-                fills,
-                executed,
-            })
+            return { fills, executed };
         }
         else if (order.side === "SELL") {
             this.logMatchingSide(order, "before");
-            const { fills, executed } = this.matchSells(order);
+            const { fills, executed } = orderType === "POST_ONLY" ? { fills: [], executed: 0 } : this.matchSells(order);
             order.filled = executed;
             this.logMatchingSide(order, "after");
 
-            if (order.quantity - executed <= EPSILON) {
-                console.log("[ORDERBOOK][CREATE_ORDER] Fully matched", {
+            if (order.quantity - executed <= EPSILON || !shouldRest) {
+                console.log("[ORDERBOOK][CREATE_ORDER] Completed", {
                     orderId: order.orderId,
+                    orderType,
                     executed,
                     fillCount: fills.length,
                 });
-                return ({
-                    fills,
-                    executed
-                })
+                return { fills, executed };
             }
 
             console.log("[ORDERBOOK][CREATE_ORDER] Resting on asks", {
@@ -119,10 +140,7 @@ export class orderBook {
             });
             this.asks.push(order);
             this.asks.sort((a, b) => a.price - b.price);
-            return ({
-                fills,
-                executed,
-            })
+            return { fills, executed };
         }
         throw new Error(`Unsupported order side: ${String(order.side)}`);
     }
@@ -134,17 +152,23 @@ export class orderBook {
         let touchedCount = 0;
         let remainingToExecute = quantity - filled;
 
+        const isMarket = order.orderType === "MARKET";
         for (let i = 0; i < this.asks.length; i++) {
             let ask = this.asks[i]!;
 
-            if (ask.price > price) {
+            if (!isMarket && ask.price > price) {
                 break;
             }
-
-            const remainingAskQuantity = ask.quantity - ask.filled;
             if (executed >= remainingToExecute - 1e-9) {
                 break;
             }
+            // Self-Trade Prevention (STP): never match a user against their own resting order.
+            if (ask.userId === userId) {
+                touchedCount++;
+                continue;
+            }
+
+            const remainingAskQuantity = ask.quantity - ask.filled;
             if (remainingAskQuantity > 0) {
                 let filledQty = Math.min(remainingToExecute - executed, remainingAskQuantity);
                 executed += filledQty;
@@ -184,16 +208,22 @@ export class orderBook {
         let touchedCount = 0;
         let remainingToExecute = quantity - filled;
 
+        const isMarket = order.orderType === "MARKET";
         for (let i = 0; i < this.bids.length; i++) {
             let bid = this.bids[i]!;
-            if (price > bid?.price) {
+            if (!isMarket && price > bid?.price) {
                 break;
             }
-
-            const remainingBidQuantity = bid.quantity - bid.filled;
             if (executed >= remainingToExecute - 1e-9) {
                 break;
             }
+            // Self-Trade Prevention (STP): never match a user against their own resting order.
+            if (bid.userId === userId) {
+                touchedCount++;
+                continue;
+            }
+
+            const remainingBidQuantity = bid.quantity - bid.filled;
             if (remainingBidQuantity > 0) {
                 let filledQty = Math.min(remainingToExecute - executed, remainingBidQuantity);
                 executed += filledQty;
