@@ -50,8 +50,25 @@ export async function startProcessor() {
     await ensureConsumerGroup(redisClient);
     startCron();
 
+    let shuttingDown = false;
+    const handleShutdown = async (signal: string) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        console.log(`[DB-WORKER] Received ${signal}, shutting down cleanly...`);
+        try {
+            if (redisClient.isOpen) {
+                await redisClient.quit();
+            }
+            await timeScaleClient.end().catch(() => undefined);
+        } finally {
+            process.exit(0);
+        }
+    };
+    process.on("SIGINT", () => void handleShutdown("SIGINT"));
+    process.on("SIGTERM", () => void handleShutdown("SIGTERM"));
+
     // Recover any unacknowledged pending entries from a prior crash before reading new entries.
-    while (true) {
+    while (!shuttingDown) {
         const pending = await redisClient.xReadGroup(
             DB_GROUP,
             DB_CONSUMER,
@@ -63,7 +80,7 @@ export async function startProcessor() {
         await processStreamEntries(redisClient, entries);
     }
 
-    while (true) {
+    while (!shuttingDown) {
         const response = await redisClient.xReadGroup(
             DB_GROUP,
             DB_CONSUMER,
