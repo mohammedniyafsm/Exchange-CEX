@@ -208,17 +208,17 @@ async function placeOrder(side: "BUY" | "SELL", price: number, quantity: number)
             },
             getAuthHeaders(),
         );
-    } catch {
-        // ignored
+    } catch (err) {
+        console.warn(`[MM] placeOrder(${side} @ ${Math.round(price)}) failed:`, (err as Error).message);
     }
 }
 
 async function cancelOrder(orderId: string): Promise<void> {
     if (!authToken) return;
     try {
-        await axios.delete(`${BASE_URL}/api/v1/orders/${encodeURIComponent(orderId)}`, getAuthHeaders());
-    } catch {
-        // ignored
+        await axios.delete(`${BASE_URL}/api/v1/orders/${encodeURIComponent(orderId)}?market=${encodeURIComponent(MARKET)}`, getAuthHeaders());
+    } catch (err) {
+        console.warn(`[MM] cancelOrder(${orderId}) failed:`, (err as Error).message);
     }
 }
 
@@ -250,8 +250,9 @@ async function tickMarket(): Promise<void> {
                 ? (bestBid + bestAsk) / 2
                 : (bestBid ?? bestAsk ?? target);
 
-        // 1. Place new maker ladder orders FIRST so the order book never goes empty
+        // 1. Place new maker ladder orders only for price levels not already covered by open orders
         const intTarget = Math.round(target);
+        const existingKeys = new Set(openOrders.map((o) => `${o.side}:${Math.round(o.price)}`));
         const placePromises: Promise<void>[] = [];
 
         for (let i = 1; i <= LADDER_LEVELS; i++) {
@@ -260,8 +261,12 @@ async function tickMarket(): Promise<void> {
 
             if (bidPrice > 0 && askPrice > bidPrice) {
                 const qty = MAKER_BASE_QTY * (0.8 + Math.random() * 0.8) * (1 + i * 0.2);
-                placePromises.push(placeOrder("BUY", bidPrice, qty));
-                placePromises.push(placeOrder("SELL", askPrice, qty));
+                if (!existingKeys.has(`BUY:${bidPrice}`)) {
+                    placePromises.push(placeOrder("BUY", bidPrice, qty));
+                }
+                if (!existingKeys.has(`SELL:${askPrice}`)) {
+                    placePromises.push(placeOrder("SELL", askPrice, qty));
+                }
             }
         }
 
