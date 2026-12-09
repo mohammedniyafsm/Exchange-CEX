@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from "fs";
 import { dirname } from "path";
 
 export interface WalEntry {
@@ -94,5 +94,14 @@ export class WriteAheadLog {
             }
         }
         return ids;
+    }
+
+    compact(upToSeq: number): void {
+        if (!existsSync(this.walPath)) return;
+        const retained = this.readAfter(upToSeq);
+        const tmpPath = `${this.walPath}.${process.pid}.tmp`;
+        const content = retained.map((entry) => JSON.stringify(entry)).join("\n") + (retained.length ? "\n" : "");
+        writeFileSync(tmpPath, content, "utf-8");
+        renameSync(tmpPath, this.walPath);
     }
 }
