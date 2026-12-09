@@ -5,7 +5,8 @@
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "dev": "tsc -b && node ./dist/index.js"
+    "dev": "tsc -b && node ./dist/index.js",
+    "test": "tsc -b && node --test ./dist/trade/orderbook.test.js"
   },
   "keywords": [],
   "author": "",
