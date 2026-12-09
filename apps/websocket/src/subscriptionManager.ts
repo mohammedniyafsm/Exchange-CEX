@@ -7,12 +7,13 @@ export class subscriptionManager {
     private subscriptions: Map<string, string[]> = new Map();
     private reverseSubscriptions: Map<string, string[]> = new Map();
     private redisClient: RedisClientType;
+    private connectPromise: Promise<void>;
 
     private constructor() {
         this.redisClient = createClient({
             url: process.env.REDIS_URL,
         });
-        this.redisClient.connect();
+        this.connectPromise = this.redisClient.connect().then(() => undefined);
     }
 
     public static getInstance() {
@@ -36,7 +37,9 @@ export class subscriptionManager {
             (this.reverseSubscriptions.get(subscription) || []).concat(userId),
         );
         if (this.reverseSubscriptions.get(subscription)?.length == 1) {
-            this.redisClient.subscribe(subscription, this.redisCallbackHandler);
+            void this.connectPromise
+                .then(() => this.redisClient.subscribe(subscription, this.redisCallbackHandler))
+                .catch((error) => console.error(`[WS][REDIS] Subscribe failed for ${subscription}`, error));
         }
     }
 
@@ -58,7 +61,9 @@ export class subscriptionManager {
             );
             if (this.reverseSubscriptions.get(subscription)?.length == 0) {
                 this.reverseSubscriptions.delete(subscription);
-                this.redisClient.unsubscribe(subscription);
+                void this.connectPromise
+                    .then(() => this.redisClient.unsubscribe(subscription))
+                    .catch((error) => console.error(`[WS][REDIS] Unsubscribe failed for ${subscription}`, error));
             }
         }
     }
