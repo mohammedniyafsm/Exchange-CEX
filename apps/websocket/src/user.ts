@@ -46,7 +46,8 @@ export class User {
                     !Array.isArray(parsedMessage.params) ||
                     !parsedMessage.params.every((channel: unknown) =>
                         typeof channel === "string" &&
-                        /^market:(depth|trades):[A-Z0-9]+_[A-Z0-9]+$/.test(channel)
+                        (/^(market:(depth|trades):[A-Z0-9]+_[A-Z0-9]+)$/.test(channel) ||
+                         /^(user:(orders|balances):[A-Za-z0-9_-]+)$/.test(channel))
                     )
                 ) {
                     this.emit({ type: "ERROR", message: "Invalid subscription request" });
