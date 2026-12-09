@@ -21,15 +21,21 @@ export async function saveTradeToTimescale(data: {
     quoteQuantity?: number;
     timestamp: number;
 }) {
+    const tradeTime = new Date(data.timestamp);
+    const quoteQty = data.quoteQuantity ?? Number(data.price) * Number(data.quantity);
     await timeScaleClient.query(
         `INSERT INTO trades (time, market, price, quantity, quote_quantity)
-         VALUES ($1, $2, $3, $4, $5)`,
+         SELECT $1, $2, $3, $4, $5
+         WHERE NOT EXISTS (
+             SELECT 1 FROM trades
+             WHERE time = $1 AND market = $2 AND price = $3 AND quantity = $4
+         )`,
         [
-            new Date(data.timestamp),
+            tradeTime,
             data.market,
             data.price,
             data.quantity,
-            data.quoteQuantity ?? Number(data.price) * Number(data.quantity),
+            quoteQty,
         ],
     );
 }
