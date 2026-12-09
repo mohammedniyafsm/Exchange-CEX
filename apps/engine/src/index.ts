@@ -1,10 +1,11 @@
 import "dotenv/config";
 import { RedisManager } from "./redis/redis.js";
 import { MatchEngine } from "./trade/engine.js";
-import type { Side } from "./trade/orderbook.js";
+import type { OrderType, Side } from "./trade/orderbook.js";
 
 export interface OrderMessage {
     orderId?: string,
+    orderType?: OrderType,
     userId: string,
     market: string,
     side: Side,
@@ -41,9 +42,27 @@ async function handleStreamItem(engine: MatchEngine, streamId: string, element: 
 async function main() {
     const engine = await MatchEngine.create();
     const redis = RedisManager.getInstance();
+    let shuttingDown = false;
+
+    const handleShutdown = async (signal: string) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        console.log(`[ENGINE] Received ${signal}, flushing snapshot & WAL...`);
+        try {
+            engine.shutdown();
+            await redis.close();
+        } catch (error) {
+            console.error("[ENGINE] Error during graceful shutdown", error);
+        } finally {
+            process.exit(0);
+        }
+    };
+
+    process.on("SIGINT", () => void handleShutdown("SIGINT"));
+    process.on("SIGTERM", () => void handleShutdown("SIGTERM"));
 
     console.log("Engine consumer started, recovering pending stream items...");
-    while (true) {
+    while (!shuttingDown) {
         const pending = await redis.getPendingOrders();
         if (pending.length === 0) break;
         for (const item of pending) {
@@ -52,7 +71,7 @@ async function main() {
     }
 
     console.log("Engine consumer waiting for orders on Redis Stream...");
-    while (true) {
+    while (!shuttingDown) {
         const item = await redis.getNextOrder();
         if (!item) continue;
         await handleStreamItem(engine, item.streamId, item.element);
