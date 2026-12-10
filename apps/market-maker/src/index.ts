@@ -6,10 +6,12 @@ const MARKET = "SOL_USDC";
 
 const MM_EMAIL = process.env.MARKET_MAKER_EMAIL ?? "marketmaker@cryptolattice.com";
 const MM_PASSWORD = process.env.MARKET_MAKER_PASSWORD ?? "MarketMakerPassword123!";
+const TAKER_EMAIL = process.env.MARKET_TAKER_EMAIL ?? "markettaker@cryptolattice.com";
+const TAKER_PASSWORD = process.env.MARKET_TAKER_PASSWORD ?? "MarketTakerPassword123!";
 
 const TICK_MS = Number(process.env.TICK_MS ?? 1500);
 const REAL_PRICE_REFRESH_MS = 10_000;
-const LADDER_LEVELS = Number(process.env.LADDER_LEVELS ?? 8);
+const LADDER_LEVELS = Number(process.env.LADDER_LEVELS ?? 13);
 const LADDER_SPREAD_BPS = 20; // 0.20% spread
 const LADDER_PER_LEVEL_BPS = 10; // 0.10% distance per level
 const STALE_BPS = 60; // cancel orders > 0.60% away from target
@@ -18,9 +20,10 @@ const RANDOM_CANCEL_PROBABILITY = Number(process.env.RANDOM_CANCEL_PROBABILITY ?
 const MAKER_BASE_QTY = 0.5;
 const TAKER_MIN_QTY = 0.05;
 const TAKER_MAX_QTY = 0.25;
-const PRICE_TICK_SIZE = 1;
+const PRICE_TICK_SIZE = 0.25;
 
 let authToken: string | null = null;
+let takerToken: string | null = null;
 let currentTargetPrice = 150.0;
 let isTicking = false;
 
@@ -45,77 +48,81 @@ interface OpenOrder {
     status: string;
 }
 
-function getAuthHeaders() {
+function getAuthHeaders(token: string | null = authToken) {
     return {
         headers: {
-            Authorization: `Bearer ${authToken}`,
+            Authorization: `Bearer ${token}`,
             "Content-Type": "application/json",
         },
     };
 }
 
-async function authenticate(): Promise<void> {
-    console.log(`[MM] Authenticating bot account: ${MM_EMAIL}...`);
+async function authenticateAccount(email: string, password: string, label: string): Promise<string | null> {
+    console.log(`[MM] Authenticating ${label} account: ${email}...`);
     try {
         const signinRes = await axios.post(`${BASE_URL}/api/v1/auth/signin`, {
-            email: MM_EMAIL,
-            password: MM_PASSWORD,
+            email,
+            password,
         });
         if (signinRes.data?.token) {
-            authToken = signinRes.data.token;
-            console.log("[MM] Logged in successfully.");
-            await ensureSufficientBalance();
-            return;
+            console.log(`[MM] ${label} logged in successfully.`);
+            await ensureSufficientBalance(signinRes.data.token, label);
+            return signinRes.data.token as string;
         }
     } catch {
         // user may not exist yet, try signup
     }
 
     try {
-        console.log("[MM] Account not found. Creating new market maker account...");
+        console.log(`[MM] ${label} account not found. Creating account...`);
         const signupRes = await axios.post(`${BASE_URL}/api/v1/auth/signup`, {
-            email: MM_EMAIL,
-            password: MM_PASSWORD,
+            email,
+            password,
         });
         if (signupRes.data?.token) {
-            authToken = signupRes.data.token;
-            console.log("[MM] Account created and authenticated.");
-            await ensureSufficientBalance();
-            return;
+            console.log(`[MM] ${label} account created and authenticated.`);
+            await ensureSufficientBalance(signupRes.data.token, label);
+            return signupRes.data.token as string;
         }
     } catch (err) {
-        console.error("[MM] Authentication failed:", (err as Error).message);
+        console.error(`[MM] ${label} authentication failed:`, (err as Error).message);
     }
+    return null;
 }
 
-async function ensureSufficientBalance(): Promise<void> {
-    if (!authToken) return;
+async function authenticate(): Promise<void> {
+    authToken = await authenticateAccount(MM_EMAIL, MM_PASSWORD, "Maker");
+    takerToken = await authenticateAccount(TAKER_EMAIL, TAKER_PASSWORD, "Taker");
+}
+
+async function ensureSufficientBalance(token: string, label = "Maker"): Promise<void> {
+    if (!token) return;
     try {
-        const { data } = await axios.get(`${BASE_URL}/api/v1/balance`, getAuthHeaders());
+        const { data } = await axios.get(`${BASE_URL}/api/v1/balance`, getAuthHeaders(token));
         const balances = (data.balances ?? []) as { asset: string; available: string }[];
         const solBal = Number(balances.find((b) => b.asset === "SOL")?.available ?? 0);
         const usdcBal = Number(balances.find((b) => b.asset === "USDC")?.available ?? 0);
 
-        console.log(`[MM] Balances: ${solBal.toFixed(2)} SOL | ${usdcBal.toFixed(2)} USDC`);
+        console.log(`[MM:${label}] Balances: ${solBal.toFixed(2)} SOL | ${usdcBal.toFixed(2)} USDC`);
 
         if (solBal < 100) {
-            console.log("[MM] Depositing initial SOL liquidity...");
+            console.log(`[MM:${label}] Depositing initial SOL liquidity...`);
             await axios.post(
                 `${BASE_URL}/api/v1/balance/deposit`,
                 { asset: "SOL", amount: 5000 },
-                getAuthHeaders(),
+                getAuthHeaders(token),
             );
         }
         if (usdcBal < 10000) {
-            console.log("[MM] Depositing initial USDC liquidity...");
+            console.log(`[MM:${label}] Depositing initial USDC liquidity...`);
             await axios.post(
                 `${BASE_URL}/api/v1/balance/deposit`,
                 { asset: "USDC", amount: 1_000_000 },
-                getAuthHeaders(),
+                getAuthHeaders(token),
             );
         }
     } catch (err) {
-        console.error("[MM] Failed to verify/deposit balance:", (err as Error).message);
+        console.error(`[MM:${label}] Failed to verify/deposit balance:`, (err as Error).message);
     }
 }
 
@@ -195,21 +202,22 @@ async function getOpenOrders(): Promise<OpenOrder[]> {
     }
 }
 
-async function placeOrder(side: "BUY" | "SELL", price: number, quantity: number): Promise<void> {
-    if (!authToken) return;
+async function placeOrder(side: "BUY" | "SELL", price: number, quantity: number, token: string | null = authToken): Promise<void> {
+    if (!token) return;
+    const cleanPrice = Number(price.toFixed(2));
     try {
         await axios.post(
             `${BASE_URL}/api/v1/orders`,
             {
                 market: MARKET,
                 side,
-                price: Math.round(price),
+                price: cleanPrice,
                 quantity: Number(quantity.toFixed(3)),
             },
-            getAuthHeaders(),
+            getAuthHeaders(token),
         );
     } catch (err) {
-        console.warn(`[MM] placeOrder(${side} @ ${Math.round(price)}) failed:`, (err as Error).message);
+        console.warn(`[MM] placeOrder(${side} @ ${cleanPrice}) failed:`, (err as Error).message);
     }
 }
 
@@ -223,7 +231,7 @@ async function cancelOrder(orderId: string): Promise<void> {
 }
 
 function quantize(price: number): number {
-    return Math.round(price / PRICE_TICK_SIZE) * PRICE_TICK_SIZE;
+    return Number((Math.round(price / PRICE_TICK_SIZE) * PRICE_TICK_SIZE).toFixed(2));
 }
 
 async function tickMarket(): Promise<void> {
@@ -251,20 +259,20 @@ async function tickMarket(): Promise<void> {
                 : (bestBid ?? bestAsk ?? target);
 
         // 1. Place new maker ladder orders only for price levels not already covered by open orders
-        const intTarget = Math.round(target);
-        const existingKeys = new Set(openOrders.map((o) => `${o.side}:${Math.round(o.price)}`));
+        const midTarget = quantize(target);
+        const existingKeys = new Set(openOrders.map((o) => `${o.side}:${quantize(o.price).toFixed(2)}`));
         const placePromises: Promise<void>[] = [];
 
         for (let i = 1; i <= LADDER_LEVELS; i++) {
-            const bidPrice = quantize(intTarget - i);
-            const askPrice = quantize(intTarget + i);
+            const bidPrice = quantize(midTarget - i * PRICE_TICK_SIZE);
+            const askPrice = quantize(midTarget + i * PRICE_TICK_SIZE);
 
             if (bidPrice > 0 && askPrice > bidPrice) {
-                const qty = MAKER_BASE_QTY * (0.8 + Math.random() * 0.8) * (1 + i * 0.2);
-                if (!existingKeys.has(`BUY:${bidPrice}`)) {
+                const qty = MAKER_BASE_QTY * (0.8 + Math.random() * 0.8) * (1 + i * 0.15);
+                if (!existingKeys.has(`BUY:${bidPrice.toFixed(2)}`)) {
                     placePromises.push(placeOrder("BUY", bidPrice, qty));
                 }
-                if (!existingKeys.has(`SELL:${askPrice}`)) {
+                if (!existingKeys.has(`SELL:${askPrice.toFixed(2)}`)) {
                     placePromises.push(placeOrder("SELL", askPrice, qty));
                 }
             }
@@ -272,16 +280,16 @@ async function tickMarket(): Promise<void> {
 
         await Promise.allSettled(placePromises);
 
-        // 2. Taker churn (executes small trades to produce candles and live trades on UI)
-        if (bestBid !== null && bestAsk !== null && Math.random() < 0.75) {
+        // 2. Taker churn from separate taker account (avoids Self-Trade Prevention so trades & candles actually execute)
+        if (takerToken && bestBid !== null && bestAsk !== null && Math.random() < 0.75) {
             const takerQty = TAKER_MIN_QTY + Math.random() * (TAKER_MAX_QTY - TAKER_MIN_QTY);
             const side: "BUY" | "SELL" = Math.random() < 0.5 ? "BUY" : "SELL";
-            const takerPrice = Math.round(side === "BUY" ? bestAsk : bestBid);
-            await placeOrder(side, takerPrice, takerQty);
+            const takerPrice = quantize(side === "BUY" ? bestAsk : bestBid);
+            await placeOrder(side, takerPrice, takerQty, takerToken);
         }
 
         // 3. Cancel stale / crossing orders AFTER new liquidity is on the book
-        const staleAbs = Math.max(LADDER_LEVELS + 2, Math.round((intTarget * STALE_BPS) / 10_000));
+        const staleAbs = Math.max((LADDER_LEVELS + 2) * PRICE_TICK_SIZE, (midTarget * STALE_BPS) / 10_000);
         const cancelPromises: Promise<void>[] = [];
 
         for (const o of openOrders) {
