@@ -20,8 +20,8 @@ export default {
         panel: '0 0 0 1px rgba(36,40,46,0.8)'
       },
       fontFamily: {
-        sans: ['Inter', 'ui-sans-serif', 'system-ui', 'sans-serif'],
-        mono: ['JetBrains Mono', 'SFMono-Regular', 'ui-monospace', 'monospace']
+        sans: ['Geist', '-apple-system', 'BlinkMacSystemFont', 'ui-sans-serif', 'system-ui', 'sans-serif'],
+        mono: ['Geist Mono', 'SFMono-Regular', 'ui-monospace', 'monospace']
       }
     }
   },

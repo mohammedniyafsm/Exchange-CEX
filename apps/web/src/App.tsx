@@ -5,11 +5,13 @@ import { PortfolioPage } from './pages/PortfolioPage'
 import { SettingsPage } from './pages/SettingsPage'
 import TradingPage from './pages/TradingPage'
 import { WalletPage } from './pages/WalletPage'
+import HomepagePrototype from './prototypes/homepage/HomepagePrototype'
 
 export default function App() {
   return (
     <Routes>
       <Route path="/" element={<Navigate to="/trade" replace />} />
+      <Route path="/prototypes/homepage" element={<HomepagePrototype />} />
       <Route path="/trade/:symbol?" element={<TradingPage />} />
       <Route path="/markets" element={<MarketsPage />} />
       <Route path="/portfolio" element={<PortfolioPage />} />
