@@ -20,11 +20,33 @@ type Props = {
   chartRange?: string
 }
 
-const padding = { top: 12, right: 58, bottom: 27, left: 10 }
+const padding = { top: 44, right: 64, bottom: 26, left: 10 }
 const minimumVisibleBars = 12
 
 const formatPrice = (value: number) => `$${value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: value < 1 ? 6 : 2 })}`
 const formatDate = (value: number) => new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(value)
+
+function computeSMA(data: MarketChartCandle[], period: number): Array<number | null> {
+  const result: Array<number | null> = []
+  let sum = 0
+  for (let i = 0; i < data.length; i += 1) {
+    sum += data[i].close
+    if (i >= period) sum -= data[i - period].close
+    result.push(i >= period - 1 ? sum / period : null)
+  }
+  return result
+}
+
+function computeVolumeSMA(data: MarketChartCandle[], period: number): Array<number | null> {
+  const result: Array<number | null> = []
+  let sum = 0
+  for (let i = 0; i < data.length; i += 1) {
+    sum += data[i].volume
+    if (i >= period) sum -= data[i - period].volume
+    result.push(i >= period - 1 ? sum / period : null)
+  }
+  return result
+}
 
 export function MarketChart({ data, symbol = 'SOL/USDC', name = 'Solana', height = 380, loading = false, live = false, chartRange = 'All' }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null)
@@ -90,16 +112,56 @@ export function MarketChart({ data, symbol = 'SOL/USDC', name = 'Solana', height
   const priceBottom = volumeTop - 12
   const priceHeight = Math.max(1, priceBottom - plotTop)
   const step = plotWidth / Math.max(candles.length, 1)
-  const bodyWidth = Math.max(1, Math.min(step * 0.62, 10))
+  const bodyWidth = Math.max(2, Math.min(step * 0.52, 7.5))
   const hovered = hoverIndex == null ? undefined : candles[hoverIndex]
   const last = candles[candles.length - 1]
+  const activeCandle = hovered ?? last
+
+  const ma7All = useMemo(() => computeSMA(series, 7), [series])
+  const ma25All = useMemo(() => computeSMA(series, 25), [series])
+  const ma99All = useMemo(() => computeSMA(series, 99), [series])
+  const volMa5All = useMemo(() => computeVolumeSMA(series, 5), [series])
+  const volMa10All = useMemo(() => computeVolumeSMA(series, 10), [series])
+
+  const ma7 = useMemo(() => ma7All.slice(boundedStart, boundedStart + boundedVisibleBars), [ma7All, boundedStart, boundedVisibleBars])
+  const ma25 = useMemo(() => ma25All.slice(boundedStart, boundedStart + boundedVisibleBars), [ma25All, boundedStart, boundedVisibleBars])
+  const ma99 = useMemo(() => ma99All.slice(boundedStart, boundedStart + boundedVisibleBars), [ma99All, boundedStart, boundedVisibleBars])
+  const volMa5 = useMemo(() => volMa5All.slice(boundedStart, boundedStart + boundedVisibleBars), [volMa5All, boundedStart, boundedVisibleBars])
+  const volMa10 = useMemo(() => volMa10All.slice(boundedStart, boundedStart + boundedVisibleBars), [volMa10All, boundedStart, boundedVisibleBars])
+
+  const buildLinePath = useCallback(
+    (values: Array<number | null>, yFn: (v: number) => number) => {
+      let path = ''
+      for (let i = 0; i < values.length; i += 1) {
+        const val = values[i]
+        if (val == null) continue
+        const x = padding.left + step * (i + 0.5)
+        const y = yFn(val)
+        path += `${path === '' ? 'M' : ' L'}${x.toFixed(1)},${y.toFixed(1)}`
+      }
+      return path
+    },
+    [step]
+  )
+
+  const activeIndexInSeries = hoverIndex != null ? boundedStart + hoverIndex : series.length - 1
+  const activeMa7 = ma7All[activeIndexInSeries]
+  const activeMa25 = ma25All[activeIndexInSeries]
+  const activeMa99 = ma99All[activeIndexInSeries]
+
+  let highIdx = 0
+  let lowIdx = 0
+  for (let i = 1; i < candles.length; i += 1) {
+    if (candles[i].high > candles[highIdx].high) highIdx = i
+    if (candles[i].low < candles[lowIdx].low) lowIdx = i
+  }
 
   const domain = useMemo(() => {
     if (candles.length === 0) return [0, 1] as const
     const low = Math.min(...candles.map((candle) => candle.low))
     const high = Math.max(...candles.map((candle) => candle.high))
-    const extra = (high - low) * 0.08 || Math.abs(high) * 0.02 || 1
-    const stepSize = 1
+    const extra = Math.max((high - low) * 0.28, Math.abs(high) * 0.025, 1)
+    const stepSize = 0.5
     return [Math.floor((low - extra) / stepSize) * stepSize, Math.ceil((high + extra) / stepSize) * stepSize] as const
   }, [candles])
   const [domainLow, domainHigh] = domain
@@ -257,51 +319,126 @@ export function MarketChart({ data, symbol = 'SOL/USDC', name = 'Solana', height
               const y = priceY(tick)
               return (
                 <g key={tick}>
-                  <line x1={padding.left} x2={plotRight} y1={y} y2={y} stroke="currentColor" strokeOpacity=".13" strokeDasharray="2 4" />
-                  <text x={plotRight + 8} y={y} dominantBaseline="middle" fill="currentColor" fontSize="10" className="font-mono">{tick.toFixed(2)}</text>
+                  <line x1={padding.left} x2={plotRight} y1={y} y2={y} stroke="currentColor" strokeOpacity=".08" />
+                  <text x={plotRight + 8} y={y} dominantBaseline="middle" fill="#85858b" fontSize="10" className="font-mono">{tick.toFixed(2)}</text>
                 </g>
               )
             })}
-            <text x={(padding.left + plotRight) / 2} y={(priceBottom + plotTop) / 2} textAnchor="middle" fill="#ffffff" opacity=".025" fontSize="46" fontWeight="700">◉ Backpack</text>
+            {/* Right Price Axis Divider & Bottom Time Axis Divider */}
+            <line x1={plotRight} x2={plotRight} y1={0} y2={plotBottom} stroke="currentColor" strokeOpacity=".12" />
+            <line x1={padding.left} x2={chartWidth} y1={plotBottom} y2={plotBottom} stroke="currentColor" strokeOpacity=".12" />
+
+            {/* Binance-style OHLC & MA(7/25/99) Top Readout */}
+            {activeCandle && (
+              <g className="font-mono" fontSize="11">
+                <text x={padding.left + 4} y={15} fill="#85858b">
+                  {new Date(activeCandle.t).toLocaleString([], { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                  <tspan dx="10" fill="#85858b">O </tspan>
+                  <tspan fill={activeCandle.close >= activeCandle.open ? '#4cc38a' : '#e5484d'}>{activeCandle.open.toFixed(2)}</tspan>
+                  <tspan dx="8" fill="#85858b">H </tspan>
+                  <tspan fill={activeCandle.close >= activeCandle.open ? '#4cc38a' : '#e5484d'}>{activeCandle.high.toFixed(2)}</tspan>
+                  <tspan dx="8" fill="#85858b">L </tspan>
+                  <tspan fill={activeCandle.close >= activeCandle.open ? '#4cc38a' : '#e5484d'}>{activeCandle.low.toFixed(2)}</tspan>
+                  <tspan dx="8" fill="#85858b">C </tspan>
+                  <tspan fill={activeCandle.close >= activeCandle.open ? '#4cc38a' : '#e5484d'}>{activeCandle.close.toFixed(2)}</tspan>
+                  <tspan dx="8" fill="#85858b">Change </tspan>
+                  <tspan fill={activeCandle.close >= activeCandle.open ? '#4cc38a' : '#e5484d'}>
+                    {activeCandle.open > 0 ? `${(((activeCandle.close - activeCandle.open) / activeCandle.open) * 100) >= 0 ? '+' : ''}${(((activeCandle.close - activeCandle.open) / activeCandle.open) * 100).toFixed(2)}%` : '0.00%'}
+                  </tspan>
+                </text>
+                <text x={padding.left + 4} y={32} fontSize="10.5">
+                  <tspan fill="#85858b">MA(7) </tspan>
+                  <tspan fill="#f5b336">{activeMa7 != null ? activeMa7.toFixed(2) : '—'}</tspan>
+                  <tspan dx="10" fill="#85858b">MA(25) </tspan>
+                  <tspan fill="#d946ef">{activeMa25 != null ? activeMa25.toFixed(2) : '—'}</tspan>
+                  <tspan dx="10" fill="#85858b">MA(99) </tspan>
+                  <tspan fill="#8b5cf6">{activeMa99 != null ? activeMa99.toFixed(2) : '—'}</tspan>
+                </text>
+              </g>
+            )}
+
             {timeIndexes.map((index) => {
               const x = padding.left + step * (index + 0.5)
-              return <line key={`time-grid-${index}`} x1={x} x2={x} y1={plotTop} y2={plotBottom} stroke="currentColor" strokeOpacity=".08" />
+              return <line key={`time-grid-${index}`} x1={x} x2={x} y1={plotTop} y2={plotBottom} stroke="currentColor" strokeOpacity=".06" />
             })}
             {timeIndexes.map((index) => {
               const candle = candles[index]
-              return candle ? (
-                <text key={candle.t} x={padding.left + step * (index + 0.5)} y={height - 6} textAnchor="middle" fill="currentColor" fontSize="10" className="font-mono">
-                  {new Date(candle.t).toLocaleDateString([], { month: 'short', day: 'numeric' })}
+              if (!candle) return null
+              const spanMs = candles.length > 1 ? candles[candles.length - 1].t - candles[0].t : 0
+              const label = spanMs < 36 * 60 * 60 * 1000
+                ? new Date(candle.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                : new Date(candle.t).toLocaleDateString([], { month: 'short', day: 'numeric' })
+              return (
+                <text key={candle.t} x={padding.left + step * (index + 0.5)} y={height - 6} textAnchor="middle" fill="#85858b" fontSize="10" className="font-mono">
+                  {label}
                 </text>
-              ) : null
+              )
             })}
             {hoverIndex != null && (
               <rect x={padding.left + step * hoverIndex} y={plotTop} width={step} height={plotBottom - plotTop} fill="currentColor" opacity=".045" />
             )}
             {candles.map((candle, index) => {
               const x = padding.left + step * (index + 0.5)
-              const color = candle.close >= candle.open ? '#24d39a' : '#f25468'
+              const color = candle.close >= candle.open ? '#4cc38a' : '#e5484d'
               const openY = priceY(candle.open)
               const closeY = priceY(candle.close)
-              const bodyHeight = Math.max(1, Math.abs(closeY - openY))
-              const barHeight = Math.max(1, (candle.volume / maxVolume) * volumeHeight * 0.88)
+              const bodyHeight = Math.max(1.5, Math.abs(closeY - openY))
+              const barHeight = Math.max(1, (candle.volume / maxVolume) * volumeHeight * 0.85)
               return (
                 <g key={`${candle.t}-${index}`}>
                   <line x1={x} x2={x} y1={priceY(candle.high)} y2={priceY(candle.low)} stroke={color} strokeWidth="1.2" />
-                  <rect x={x - bodyWidth / 2} y={Math.min(openY, closeY)} width={bodyWidth} height={bodyHeight} rx="1" fill={color} />
-                  <rect x={x - bodyWidth / 2} y={plotBottom - barHeight} width={bodyWidth} height={barHeight} rx="1" fill={color} opacity=".36" />
+                  <rect x={x - bodyWidth / 2} y={Math.min(openY, closeY)} width={bodyWidth} height={bodyHeight} rx="0.5" fill={color} />
+                  <rect x={x - bodyWidth / 2} y={plotBottom - barHeight} width={bodyWidth} height={barHeight} rx="0.5" fill={color} opacity=".5" />
                 </g>
               )
             })}
-            <text x={padding.left + 4} y={volumeTop + 14} fill="#858b99" fontSize="10">Volume SMA</text>
-            <text x={padding.left + 68} y={volumeTop + 14} fill="#e85b67" fontSize="10" className="font-mono">{(candles.reduce((sum, candle) => sum + candle.volume, 0) / Math.max(candles.length, 1) / 1000).toFixed(2)}K</text>
-            <text x={plotRight + 8} y={volumeTop + 14} fill="#858b99" fontSize="10" className="font-mono">{(maxVolume / 1000).toFixed(0)}K</text>
-            <line x1={padding.left} x2={chartWidth} y1={volumeTop - 6} y2={volumeTop - 6} stroke="currentColor" strokeOpacity=".2" />
+
+            {/* MA(7), MA(25), MA(99) Curves */}
+            <path d={buildLinePath(ma99, priceY)} fill="none" stroke="#8b5cf6" strokeWidth="1.25" strokeOpacity=".85" />
+            <path d={buildLinePath(ma25, priceY)} fill="none" stroke="#d946ef" strokeWidth="1.25" strokeOpacity=".9" />
+            <path d={buildLinePath(ma7, priceY)} fill="none" stroke="#f5b336" strokeWidth="1.3" strokeOpacity=".95" />
+
+            {/* Visible High & Low Peak Markers */}
+            {candles[highIdx] && (
+              <text
+                x={padding.left + step * (highIdx + 0.5)}
+                y={Math.max(plotTop + 10, priceY(candles[highIdx].high) - 5)}
+                textAnchor="middle"
+                fill="#ededed"
+                fontSize="10"
+                className="font-mono"
+              >
+                {candles[highIdx].high.toFixed(2)}
+              </text>
+            )}
+            {candles[lowIdx] && (
+              <text
+                x={padding.left + step * (lowIdx + 0.5)}
+                y={Math.min(priceBottom - 4, priceY(candles[lowIdx].low) + 12)}
+                textAnchor="middle"
+                fill="#ededed"
+                fontSize="10"
+                className="font-mono"
+              >
+                {candles[lowIdx].low.toFixed(2)}
+              </text>
+            )}
+
+            {/* Volume Sub-Pane Divider, MA Lines & Watermark */}
+            <line x1={padding.left} x2={chartWidth} y1={volumeTop - 8} y2={volumeTop - 8} stroke="currentColor" strokeOpacity=".12" />
+            <path d={buildLinePath(volMa5, (v) => plotBottom - (v / maxVolume) * volumeHeight * 0.85)} fill="none" stroke="#38bdf8" strokeWidth="1" strokeOpacity=".7" />
+            <path d={buildLinePath(volMa10, (v) => plotBottom - (v / maxVolume) * volumeHeight * 0.85)} fill="none" stroke="#f43f5e" strokeWidth="1" strokeOpacity=".7" />
+            <text x={padding.left + 8} y={plotBottom - 8} fill="#ffffff" opacity=".06" fontSize="18" fontWeight="600" letterSpacing="-0.02em">CryptoLattice</text>
+            <text x={padding.left + 4} y={volumeTop + 10} fill="#85858b" fontSize="10" className="font-mono">
+              Vol(SOL) <tspan fill="#ededed">{(activeCandle?.volume ?? 0).toFixed(2)}</tspan>
+            </text>
+            <text x={plotRight + 8} y={volumeTop + 10} fill="#85858b" fontSize="10" className="font-mono">{maxVolume >= 1000 ? `${(maxVolume / 1000).toFixed(1)}K` : maxVolume.toFixed(0)}</text>
+
             {last && (
               <>
-                <line x1={padding.left} x2={plotRight} y1={priceY(last.close)} y2={priceY(last.close)} stroke={last.close >= last.open ? '#24d39a' : '#f25468'} strokeDasharray="4 4" strokeOpacity=".7" />
-                <rect x={plotRight + 3} y={priceY(last.close) - 9} width={padding.right - 6} height="18" rx="3" fill={last.close >= last.open ? '#24d39a' : '#f25468'} />
-                <text x={plotRight + padding.right / 2} y={priceY(last.close)} textAnchor="middle" dominantBaseline="middle" fill="#07110e" fontSize="10" fontWeight="700" className="font-mono">{last.close.toFixed(2)}</text>
+                <line x1={padding.left} x2={plotRight} y1={priceY(last.close)} y2={priceY(last.close)} stroke={last.close >= last.open ? '#4cc38a' : '#e5484d'} strokeDasharray="3 3" strokeOpacity=".7" />
+                <rect x={plotRight + 2} y={priceY(last.close) - 9} width={padding.right - 4} height="18" rx="3" fill={last.close >= last.open ? '#4cc38a' : '#e5484d'} />
+                <text x={plotRight + padding.right / 2} y={priceY(last.close)} textAnchor="middle" dominantBaseline="middle" fill="#08090b" fontSize="10" fontWeight="600" className="font-mono">{last.close.toFixed(2)}</text>
               </>
             )}
             {hoverIndex != null && (

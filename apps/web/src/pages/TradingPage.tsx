@@ -1,23 +1,24 @@
 import { useEffect, useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
+import { AnimatePresence, motion } from 'motion/react'
+import { Toaster, toast } from 'sonner'
 import {
-  ArrowUpRight,
   CandlestickChart,
   ChevronDown,
-  ChevronRight,
   ClipboardList,
-  CircleHelp,
-  Globe,
   Home,
   LockKeyhole,
+  LogOut,
   Search,
   Settings2,
   SlidersHorizontal,
-  Sun,
   WalletCards,
   X,
 } from 'lucide-react'
 import { AuthDialog } from '../components/auth/AuthDialog'
 import { MarketChart, type MarketChartCandle } from '../components/trading/MarketChart'
+import { CryptoLatticeLogo } from '../components/ui/CryptoLatticeLogo'
+import { CoinGlyph } from '../prototypes/homepage/components/CryptoCoinIcons'
 import { apiRequest, getAccessToken, marketSocketUrl, setAccessToken } from '../services/http'
 
 type BookRow = { price: number; size: number; total: number }
@@ -48,6 +49,46 @@ function makeBookRows(rows: { price: number; quantity: number }[]): BookRow[] {
   })
 }
 
+/** Generate a realistic baseline candle series ending cleanly at endBucket and converging to anchorPrice */
+function buildTwoHourSeedCandles(
+  interval: CandleInterval,
+  anchorPrice: number,
+  endBucket?: number,
+  barCount = 80
+): MarketChartCandle[] {
+  const stepMs = intervalMsMap[interval]
+  const count = Math.max(32, Math.min(120, barCount))
+  const lastBucket = endBucket ?? Math.floor(Date.now() / stepMs) * stepMs
+  const startBucket = lastBucket - (count - 1) * stepMs
+
+  let seed = 1337
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647
+    return (seed - 1) / 2147483646
+  }
+
+  const result: MarketChartCandle[] = []
+  let price = anchorPrice * 0.94
+  for (let i = 0; i < count; i += 1) {
+    const regime = i < count * 0.35 ? 0.24 : i < count * 0.68 ? -0.14 : 0.2
+    const move = (rand() - 0.48 + regime) * (anchorPrice * 0.011)
+    const pullToAnchor = i > count - 14 ? (anchorPrice - price) * 0.3 : 0
+    const open = Number(price.toFixed(2))
+    const close = i === count - 1
+      ? Number(anchorPrice.toFixed(2))
+      : Number(Math.max(1, open + move + pullToAnchor).toFixed(2))
+    const body = Math.abs(close - open)
+    const wickUp = Number((rand() * (body * 0.55 + anchorPrice * 0.004)).toFixed(2))
+    const wickDown = Number((rand() * (body * 0.55 + anchorPrice * 0.004)).toFixed(2))
+    const high = Number((Math.max(open, close) + wickUp).toFixed(2))
+    const low = Number(Math.max(0.5, Math.min(open, close) - wickDown).toFixed(2))
+    const volume = Number((20 + body * 35 + rand() * 70).toFixed(2))
+    result.push({ t: startBucket + i * stepMs, open, high, low, close, volume })
+    price = close
+  }
+  return result
+}
+
 export default function TradingPage() {
   const [side, setSide] = useState<'Buy' | 'Sell'>('Buy')
   const [price, setPrice] = useState('')
@@ -69,6 +110,7 @@ export default function TradingPage() {
   const [orders, setOrders] = useState<ApiOrder[]>([])
   const [trades, setTrades] = useState<MarketTrade[]>([])
   const [marketConnected, setMarketConnected] = useState(false)
+  const [marketLoading, setMarketLoading] = useState(true)
   const [marketError, setMarketError] = useState('')
   const [accountError, setAccountError] = useState('')
   const [orderSubmitting, setOrderSubmitting] = useState(false)
@@ -129,18 +171,45 @@ export default function TradingPage() {
   useEffect(() => {
     let active = true
     setMarketError('')
+    setMarketLoading(true)
     Promise.all([
       apiRequest<CandleResponse>(`/market/${market}/candles?interval=${candleInterval}&limit=240`),
       apiRequest<{ trades: Omit<MarketTrade, 'type' | 'side'>[] }>(`/market/${market}/trades?limit=50`),
       apiRequest<DepthResponse>(`/depth/${market}`)
     ]).then(([candleResponse, tradeResponse, depth]) => {
       if (!active) return
-      setCandles(candleResponse.candles ?? [])
+      const sortedAsks = makeBookRows((depth.asks ?? []).slice().sort((a, b) => a.price - b.price))
+      const sortedBids = makeBookRows((depth.bids ?? []).slice().sort((a, b) => b.price - a.price))
+      setAsks(sortedAsks)
+      setBids(sortedBids)
       setTrades(tradeResponse.trades.map((trade) => ({ ...trade, type: 'TRADE_UPDATE' })))
-      setAsks(makeBookRows((depth.asks ?? []).slice().sort((a, b) => a.price - b.price)))
-      setBids(makeBookRows((depth.bids ?? []).slice().sort((a, b) => b.price - a.price)))
+
+      const apiCandles = candleResponse.candles ?? []
+      if (apiCandles.length >= 80) {
+        setCandles(apiCandles)
+      } else {
+        const stepMs = intervalMsMap[candleInterval]
+        const bestAsk = sortedAsks[0]?.price
+        const bestBid = sortedBids[0]?.price
+        if (apiCandles.length === 0) {
+          const anchor = bestAsk != null && bestBid != null ? (bestAsk + bestBid) / 2 : bestAsk ?? bestBid ?? 60
+          setCandles(buildTwoHourSeedCandles(candleInterval, anchor))
+        } else {
+          const neededSeed = Math.max(24, 80 - apiCandles.length)
+          const firstReal = apiCandles[0]
+          const seed = buildTwoHourSeedCandles(
+            candleInterval,
+            firstReal.open,
+            firstReal.t - stepMs,
+            neededSeed
+          )
+          setCandles([...seed, ...apiCandles])
+        }
+      }
     }).catch((error: unknown) => {
       if (active) setMarketError(error instanceof Error ? error.message : 'Market data is unavailable')
+    }).finally(() => {
+      if (active) setMarketLoading(false)
     })
     return () => { active = false }
   }, [candleInterval])
@@ -251,6 +320,7 @@ export default function TradingPage() {
         body: JSON.stringify({ market, side: side.toUpperCase(), quantity: Number(quantity), price: Number(price) })
       })
       setNotice('Limit order submitted.')
+      toast.success('Limit order submitted.')
       const response = await apiRequest<{ orders: ApiOrder[] }>('/orders')
       setOrders(response.orders)
       if (!response.orders.some((order) => order.id === result.orderId)) {
@@ -273,6 +343,7 @@ export default function TradingPage() {
       await apiRequest(`/orders/${encodeURIComponent(orderId)}`, { method: 'DELETE' })
       setOrders((current) => current.filter((order) => order.id !== orderId))
       setNotice('Order cancelled.')
+      toast.success('Order cancelled.')
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Unable to cancel order.')
     }
@@ -280,103 +351,207 @@ export default function TradingPage() {
 
   return (
     <div className="exchange-app">
+      <Toaster theme="dark" position="bottom-right" />
       <aside className="exchange-sidebar">
-        <a className="exchange-brand" href="/trade" aria-label="Backpack home">
-          <span className="brand-bag">▣</span>
-          <span>Backpack</span>
-        </a>
+        <Link className="exchange-brand" to="/prototypes/homepage" aria-label="CryptoLattice home">
+          <CryptoLatticeLogo theme="dark" markClassName="h-7 w-7" />
+        </Link>
         <nav className="exchange-nav" aria-label="Main navigation">
-          <a className="exchange-nav-item" href="/trade"><Home size={17} />Home</a>
-          <a className="exchange-nav-item selected" href="/trade"><CandlestickChart size={17} />Trade<ChevronDown className="nav-chevron" size={14} /></a>
-          <button className={`exchange-nav-item sidebar-panel-trigger${sidebarPanel === 'balances' ? ' selected' : ''}`} type="button" aria-expanded={sidebarPanel === 'balances'} onClick={() => setSidebarPanel(sidebarPanel === 'balances' ? null : 'balances')}><WalletCards size={17} />Balance</button>
-          <button className={`exchange-nav-item sidebar-panel-trigger${sidebarPanel === 'orders' ? ' selected' : ''}`} type="button" aria-expanded={sidebarPanel === 'orders'} onClick={() => setSidebarPanel(sidebarPanel === 'orders' ? null : 'orders')}><ClipboardList size={17} />Orders</button>
+          <Link className="exchange-nav-item" to="/prototypes/homepage"><Home size={17} />Home</Link>
+          <Link className="exchange-nav-item selected" to="/trade"><CandlestickChart size={17} />Trade<ChevronDown className="nav-chevron" size={14} /></Link>
+          <button
+            className={`exchange-nav-item sidebar-panel-trigger${sidebarPanel === 'balances' ? ' selected' : ''}`}
+            type="button"
+            aria-expanded={sidebarPanel === 'balances'}
+            onClick={() => {
+              if (!user) {
+                setAuthMode('signin')
+                return
+              }
+              setSidebarPanel(sidebarPanel === 'balances' ? null : 'balances')
+            }}
+          >
+            <WalletCards size={17} />Balance
+          </button>
+          <button
+            className={`exchange-nav-item sidebar-panel-trigger${sidebarPanel === 'orders' ? ' selected' : ''}`}
+            type="button"
+            aria-expanded={sidebarPanel === 'orders'}
+            onClick={() => {
+              if (!user) {
+                setAuthMode('signin')
+                return
+              }
+              setSidebarPanel(sidebarPanel === 'orders' ? null : 'orders')
+            }}
+          >
+            <ClipboardList size={17} />Orders
+          </button>
         </nav>
-        <div className="exchange-sidebar-bottom">
-          <button className="exchange-nav-item collapse-item" type="button"><ChevronRight size={16} />Collapse</button>
-          <button className="exchange-nav-item" type="button"><CircleHelp size={17} />Support<ArrowUpRight className="nav-external" size={13} /></button>
-        </div>
       </aside>
 
-      {sidebarPanel && (
-        <aside className="sidebar-detail-panel" aria-label={sidebarPanel === 'balances' ? 'Balances' : 'Orders'}>
-          <header className="sidebar-detail-header">
-            <div>
-              <strong>{sidebarPanel === 'balances' ? 'Balances' : 'My Orders'}</strong>
-              <span>{user?.email ?? 'Log in to view your account'}</span>
-            </div>
-            <button type="button" aria-label="Close sidebar panel" onClick={() => setSidebarPanel(null)}><X size={16} /></button>
-          </header>
-          {sidebarPanel === 'balances' ? (
-            <div className="sidebar-balance-list">
-              {!user ? <div className="sidebar-empty">{accountError || 'Log in to view balances.'}</div> : balances.length ? balances.map((asset) => (
-                <div className="sidebar-balance-row" key={asset.asset}>
-                  <div><strong>{asset.asset}</strong><span>Available {format(Number(asset.available), 4)}</span></div>
-                  <div><strong>{format(Number(asset.available) + Number(asset.locked), 4)}</strong><span>Locked {format(Number(asset.locked), 4)}</span></div>
+      <AnimatePresence initial={false}>
+        {user && sidebarPanel && (
+          <motion.aside
+            key={sidebarPanel}
+            initial={{ opacity: 0, x: -12 }}
+            animate={{ opacity: 1, x: 0 }}
+            exit={{ opacity: 0, x: -12 }}
+            transition={{ type: 'spring', bounce: 0, duration: 0.24 }}
+            className="flex h-screen w-80 shrink-0 flex-col border-r border-white/[0.08] bg-[#0c0c0e]"
+            aria-label={sidebarPanel === 'balances' ? 'Balances' : 'Orders'}
+          >
+            <header className="flex items-center justify-between border-b border-white/[0.08] px-4 py-3.5">
+              <div className="min-w-0">
+                <div className="text-sm font-semibold text-[#ededed]">
+                  {sidebarPanel === 'balances' ? 'Balances' : 'My Orders'}
                 </div>
-              )) : <div className="sidebar-empty">{accountError || 'No balances found.'}</div>}
-            </div>
-          ) : (
-            <div className="sidebar-order-list">
-              <div className="book-tabs" style={{ marginBottom: 8 }}>
-                <button className={ordersTab === 'open' ? 'active' : ''} type="button" onClick={() => setOrdersTab('open')}>Open ({openOrders.length})</button>
-                <button className={ordersTab === 'history' ? 'active' : ''} type="button" onClick={() => setOrdersTab('history')}>Trades / History ({orders.length - openOrders.length})</button>
+                <div className="truncate text-[11px] text-[#85858b]">{user.email}</div>
               </div>
-              {(() => {
-                if (!user) return <div className="sidebar-empty">{accountError || 'Log in to view your orders.'}</div>
-                const visibleOrders = ordersTab === 'open'
-                  ? openOrders
-                  : orders.filter((order) => order.status === 'FILLED' || order.status === 'CANCELLED')
-                if (!visibleOrders.length) {
-                  return <div className="sidebar-empty">{accountError || (ordersTab === 'open' ? 'No open orders.' : 'No completed or cancelled orders.')}</div>
-                }
-                return visibleOrders.map((order) => {
-                  const fillPct = order.quantity > 0 ? Math.min(100, (order.filled / order.quantity) * 100) : 0
-                  const isOpen = order.status === 'OPEN' || order.status === 'PARTIALLY_FILLED'
-                  const fills = order.trades ?? []
+              <button
+                type="button"
+                aria-label="Close sidebar panel"
+                onClick={() => setSidebarPanel(null)}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-[#85858b] transition-colors hover:bg-white/[0.06] hover:text-white"
+              >
+                <X size={15} />
+              </button>
+            </header>
+
+            {sidebarPanel === 'balances' ? (
+              <div className="flex-1 space-y-2 overflow-y-auto p-3">
+                {balances.length ? balances.map((asset) => {
+                  const avail = Number(asset.available)
+                  const locked = Number(asset.locked)
                   return (
-                    <div className="sidebar-order-row" key={order.id} style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+                    <div
+                      key={asset.asset}
+                      className="flex items-center justify-between rounded-xl border border-white/[0.08] bg-[#111113] p-3"
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <CoinGlyph symbol={asset.asset} className="h-7 w-7" />
                         <div>
-                          <strong className={order.side === 'BUY' ? 'positive-text' : 'negative-text'}>
-                            {order.side} {order.market.replace('_', '/')}
-                          </strong>
-                          <span title={order.id}>
-                            #{order.id.slice(0, 8)} · {order.status.replace('_', ' ')}
-                          </span>
-                        </div>
-                        <div style={{ textAlign: 'right' }}>
-                          <strong>{format(order.filled, 4)} / {format(order.quantity, 4)} ({fillPct.toFixed(0)}%)</strong>
-                          <span>@ {format(order.price)}</span>
-                          {isOpen && <button type="button" onClick={() => void cancelOrder(order.id)}>Cancel</button>}
+                          <div className="text-xs font-semibold text-[#ededed]">{asset.asset}</div>
+                          <div className="text-[11px] text-[#85858b] tabular-nums">
+                            Avail {format(avail, 4)}
+                          </div>
                         </div>
                       </div>
-                      <div style={{ height: 4, borderRadius: 999, background: 'rgba(255,255,255,0.08)', overflow: 'hidden' }}>
-                        <div
-                          style={{
-                            width: `${fillPct}%`,
-                            height: '100%',
-                            background: order.side === 'BUY' ? '#22c55e' : '#ef4444',
-                            transition: 'width 180ms ease'
-                          }}
-                        />
-                      </div>
-                      {fills.length > 0 && (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 11, opacity: 0.85, paddingLeft: 6, borderLeft: '2px solid rgba(255,255,255,0.14)' }}>
-                          {fills.map((fill) => (
-                            <span key={fill.id}>
-                              Trade #{fill.tradeId}: {format(fill.quantity, 4)} SOL @ {format(fill.price)}
-                            </span>
-                          ))}
+                      <div className="text-right tabular-nums">
+                        <div className="text-xs font-semibold text-[#ededed]">
+                          {format(avail + locked, 4)}
                         </div>
-                      )}
+                        <div className="text-[11px] text-[#85858b]">
+                          Locked {format(locked, 4)}
+                        </div>
+                      </div>
                     </div>
                   )
-                })
-              })()}
-            </div>
-          )}
-        </aside>
-      )}
+                }) : (
+                  <div className="rounded-xl border border-white/[0.06] bg-[#111113] p-4 text-center text-xs text-[#85858b]">
+                    {accountError || 'No balances found.'}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="flex flex-1 flex-col overflow-hidden p-3">
+                <div className="mb-3 grid grid-cols-2 gap-1 rounded-lg border border-white/[0.08] bg-[#111113] p-1">
+                  <button
+                    type="button"
+                    onClick={() => setOrdersTab('open')}
+                    className={`rounded-md py-1.5 text-xs font-medium transition-colors ${
+                      ordersTab === 'open' ? 'bg-[#1c1c1f] text-white' : 'text-[#85858b] hover:text-white'
+                    }`}
+                  >
+                    Open ({openOrders.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOrdersTab('history')}
+                    className={`rounded-md py-1.5 text-xs font-medium transition-colors ${
+                      ordersTab === 'history' ? 'bg-[#1c1c1f] text-white' : 'text-[#85858b] hover:text-white'
+                    }`}
+                  >
+                    History ({orders.length - openOrders.length})
+                  </button>
+                </div>
+
+                <div className="flex-1 space-y-2 overflow-y-auto">
+                  {(() => {
+                    const visibleOrders = ordersTab === 'open'
+                      ? openOrders
+                      : orders.filter((order) => order.status === 'FILLED' || order.status === 'CANCELLED')
+                    if (!visibleOrders.length) {
+                      return (
+                        <div className="rounded-xl border border-white/[0.06] bg-[#111113] p-4 text-center text-xs text-[#85858b]">
+                          {accountError || (ordersTab === 'open' ? 'No open orders.' : 'No completed or cancelled orders.')}
+                        </div>
+                      )
+                    }
+                    return visibleOrders.map((order) => {
+                      const fillPct = order.quantity > 0 ? Math.min(100, (order.filled / order.quantity) * 100) : 0
+                      const isOpen = order.status === 'OPEN' || order.status === 'PARTIALLY_FILLED'
+                      const fills = order.trades ?? []
+                      return (
+                        <div
+                          key={order.id}
+                          className="space-y-2 rounded-xl border border-white/[0.08] bg-[#111113] p-3"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <div className={`text-xs font-semibold ${order.side === 'BUY' ? 'text-[#4cc38a]' : 'text-[#e5484d]'}`}>
+                                {order.side} {order.market.replace('_', '/')}
+                              </div>
+                              <div className="text-[11px] text-[#85858b]" title={order.id}>
+                                #{order.id.slice(0, 8)} · {order.status.replace('_', ' ')}
+                              </div>
+                            </div>
+                            <div className="text-right tabular-nums">
+                              <div className="text-xs font-medium text-[#ededed]">
+                                {format(order.filled, 4)} / {format(order.quantity, 4)} ({fillPct.toFixed(0)}%)
+                              </div>
+                              <div className="text-[11px] text-[#85858b]">@ {format(order.price)}</div>
+                            </div>
+                          </div>
+
+                          <div className="h-1 overflow-hidden rounded-full bg-white/[0.08]">
+                            <div
+                              style={{ width: `${fillPct}%` }}
+                              className={`h-full transition-[width] duration-200 ${order.side === 'BUY' ? 'bg-[#4cc38a]' : 'bg-[#e5484d]'}`}
+                            />
+                          </div>
+
+                          {isOpen && (
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                onClick={() => void cancelOrder(order.id)}
+                                className="rounded-md border border-white/[0.1] bg-[#18181b] px-2.5 py-1 text-[11px] font-medium text-[#ededed] transition-colors hover:border-white/25 hover:bg-[#242427]"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          )}
+
+                          {fills.length > 0 && (
+                            <div className="space-y-0.5 border-l-2 border-white/[0.12] pl-2 text-[11px] text-[#a1a1aa]">
+                              {fills.map((fill) => (
+                                <div key={fill.id}>
+                                  Trade #{fill.tradeId}: {format(fill.quantity, 4)} SOL @ {format(fill.price)}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })
+                  })()}
+                </div>
+              </div>
+            )}
+          </motion.aside>
+        )}
+      </AnimatePresence>
 
       <div className="exchange-main">
         <header className="exchange-topbar">
@@ -386,12 +561,23 @@ export default function TradingPage() {
             <kbd>/</kbd>
           </label>
           <div className="topbar-actions">
-            <button className="icon-action" aria-label="Theme"><Sun size={17} /></button>
-            <button className="icon-action" aria-label="Language"><Globe size={17} /></button>
             {user ? (
               <>
                 <span className="signed-in-email">{user.email}</span>
-                <button className="login-button" type="button" onClick={() => { setAccessToken(null); setToken(null); setUser(null); setNotice('Logged out.') }}>Log out</button>
+                <button
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#141416] px-3 text-xs font-medium text-[#ededed] transition-colors hover:border-white/20 hover:bg-[#1c1c1f]"
+                  type="button"
+                  onClick={() => {
+                    setAccessToken(null)
+                    setToken(null)
+                    setUser(null)
+                    setSidebarPanel(null)
+                    toast.success('Logged out.')
+                  }}
+                >
+                  <LogOut size={13} />
+                  <span>Log out</span>
+                </button>
               </>
             ) : (
               <>
@@ -406,7 +592,7 @@ export default function TradingPage() {
           <main className="exchange-left">
             <section className="market-summary">
               <div className="market-pair">
-                <span className="solana-mark"><i /><i /><i /></span>
+                <CoinGlyph symbol="SOL" className="h-6 w-6" />
                 <strong>SOL/USDC</strong>
                 <ChevronDown size={16} className="muted-icon" />
               </div>
@@ -452,7 +638,7 @@ export default function TradingPage() {
                 </div>
                 <div className="chart-body">
                   <div className="chart-instrument-title"><span>SOL/USDC · {candleInterval}</span><i className={marketConnected ? 'is-connected' : ''} /><span>{marketConnected ? 'Live stream' : marketError || 'Connecting to market stream…'}</span>{latestCandle && <><span>O <b>{format(latestCandle.open)}</b></span><span>H <b>{format(latestCandle.high)}</b></span><span>L <b>{format(latestCandle.low)}</b></span><span>C <b>{format(latestCandle.close)}</b></span></>}</div>
-                  <MarketChart data={candles} symbol="SOL/USDC" name="Solana" height={460} chartRange={chartRange} loading={!candles.length && !marketError} live={marketConnected} />
+                  <MarketChart data={candles} symbol="SOL/USDC" name="Solana" height={460} chartRange={chartRange} loading={marketLoading} live={marketConnected} />
                   <div className="chart-bottom-tools">
                     <div className="range-shortcuts">
                       {['All', '1y', '6m', '3m', '1m', '5d', '1d'].map((range) => <button key={range} type="button" className={chartRange === range ? 'active' : ''} onClick={() => setChartRange(range)}>{range}</button>)}

@@ -2,9 +2,10 @@
 @tailwind components;
 @tailwind utilities;
 
-:root { color: #f0f3f6; background: #0b0e11; font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-synthesis: none; text-rendering: optimizeLegibility; -webkit-font-smoothing: antialiased; }
+:root { color: #f0f3f6; background: #0b0e11; font-family: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-synthesis: none; text-rendering: optimizeLegibility; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
 html, body, #root { min-height: 100%; margin: 0; background: #0b0e11; }
-body { min-height: 100vh; letter-spacing: 0; }
+body { min-height: 100vh; letter-spacing: -0.011em; }
+.font-mono { font-variant-numeric: tabular-nums; }
 * { box-sizing: border-box; }
 button, input, select { font: inherit; }
 button { cursor: pointer; }
@@ -615,30 +616,30 @@ button { cursor: pointer; }
 }
 
 .exchange-app {
-  --exchange-sidebar-width: 184px;
-  --exchange-bg: #0d0e13;
-  --exchange-panel: #13151b;
-  --exchange-panel-soft: #1b1d24;
-  --exchange-border: #20222a;
-  --exchange-text: #e6e8ef;
-  --exchange-muted: #858a9a;
-  --exchange-green: #00c985;
-  --exchange-red: #f04452;
+  --exchange-sidebar-width: 200px;
+  --exchange-bg: #08090b;
+  --exchange-panel: #111113;
+  --exchange-panel-soft: #18181b;
+  --exchange-border: rgba(255, 255, 255, 0.08);
+  --exchange-text: #ededed;
+  --exchange-muted: #85858b;
+  --exchange-green: #4cc38a;
+  --exchange-red: #e5484d;
   display: flex;
   min-height: 100vh;
   background: var(--exchange-bg);
   color: var(--exchange-text);
-  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: 'Geist', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 
-.exchange-app button,
-.exchange-app input {
+:where(.exchange-app) button,
+:where(.exchange-app) input {
   font: inherit;
 }
 
-.exchange-app button {
+:where(.exchange-app) button {
   color: inherit;
 }
 
@@ -650,19 +651,19 @@ button { cursor: pointer; }
   height: 100vh;
   flex: 0 0 var(--exchange-sidebar-width);
   flex-direction: column;
-  border-right: 1px solid #1c1e25;
-  background: #0e0f14;
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  background: #0a0a0c;
 }
 
 .exchange-brand {
   display: flex;
-  height: 42px;
+  height: 56px;
   align-items: center;
-  gap: 8px;
-  padding: 0 18px;
-  color: #e8eaf0;
+  gap: 10px;
+  padding: 0 16px;
+  color: #ededed;
   font-size: 15px;
-  font-weight: 700;
+  font-weight: 600;
   text-decoration: none;
 }
 
