@@ -13,6 +13,9 @@ type DepthResponse = {
   };
 };
 
+/**
+ * Returns the current order book depth (bids and asks) for the specified market.
+ */
 DepthRouter.get("/:market", async (req, res: Response) => {
   const { market } = req.params;
   if (!/^[A-Z0-9]+_[A-Z0-9]+$/.test(market)) {
@@ -21,10 +24,10 @@ DepthRouter.get("/:market", async (req, res: Response) => {
   }
 
   try {
-    const result = await RedisManager.getInstance().sendAndWait({
+    const result = (await RedisManager.getInstance().sendAndWait({
       type: "GET_DEPTH",
-      data: { market },
-    }) as DepthResponse;
+      data: { market }
+    })) as DepthResponse;
 
     if (result.type === "DEPTH_NOT_FOUND") {
       res.status(404).json({ message: `Unknown market: ${market}` });

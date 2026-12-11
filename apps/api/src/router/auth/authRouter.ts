@@ -5,12 +5,19 @@ import { authService } from "./authService.js";
 
 const AuthRouter: RouterType = Router();
 
+/**
+ * Registers a new user account, seeds initial demo balances, and returns a signed JWT.
+ */
 AuthRouter.post("/signup", async (req: Request, res: Response) => {
   try {
     const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
     const password = req.body?.password;
 
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || typeof password !== "string" || password.length < 8) {
+    if (
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+      typeof password !== "string" ||
+      password.length < 8
+    ) {
       res.status(400).json({
         success: false,
         message: "A valid email and password with at least 8 characters are required"
@@ -34,6 +41,9 @@ AuthRouter.post("/signup", async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * Authenticates an existing user with email and password and returns a signed JWT.
+ */
 AuthRouter.post("/signin", async (req: Request, res: Response) => {
   try {
     const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
@@ -63,6 +73,9 @@ AuthRouter.post("/signin", async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * Returns the authenticated user's profile from the verified JWT payload.
+ */
 AuthRouter.get("/me", authMiddleware, (req: AuthRequest, res: Response) => {
   res.json({
     success: true,

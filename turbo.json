@@ -1,6 +1,7 @@
 {
   "$schema": "https://turborepo.dev/schema.json",
   "ui": "tui",
+  "globalPassThroughEnv": ["JWT_SECRET", "PORT", "WEB_ORIGIN", "ORDERS_STREAM", "REDIS_URL"],
   "tasks": {
     "db:generate": {
       "cache": false,

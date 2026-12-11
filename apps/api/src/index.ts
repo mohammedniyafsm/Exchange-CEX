@@ -14,10 +14,16 @@ if (!process.env.JWT_SECRET?.trim()) {
 
 const PORT = process.env.PORT || 3001;
 const app = express();
+
 const allowedOrigins = new Set([
   process.env.WEB_ORIGIN || "http://localhost:5173",
   "http://localhost:5174"
 ]);
+
+/**
+ * Applies CORS headers for whitelisted frontend origins and short-circuits
+ * preflight OPTIONS requests.
+ */
 app.use((req, res, next) => {
   const origin = req.headers.origin;
   if (origin && allowedOrigins.has(origin)) {
@@ -26,29 +32,34 @@ app.use((req, res, next) => {
   }
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
+
   if (req.method === "OPTIONS") {
     res.sendStatus(204);
     return;
   }
+
   next();
 });
 
 app.use(express.json());
 
-app.get('/', (req: Request, res: Response) => {
-  try {
-    res.send("API Working");
-  } catch (error) {
-    console.log("Test route failed");
-    res.status(500).json({ message: "Internal server error in Test route" });
-    return;
-  }
-})
+/**
+ * Root sanity-check endpoint to confirm the API HTTP server is reachable.
+ */
+app.get("/", (_req: Request, res: Response) => {
+  res.send("API Working");
+});
 
+/**
+ * Liveness probe endpoint for container orchestration and uptime checks.
+ */
 app.get("/health", (_req: Request, res: Response) => {
   res.json({ status: "ok", service: "api" });
 });
 
+/**
+ * Readiness probe endpoint that verifies Redis connectivity before accepting traffic.
+ */
 app.get("/ready", async (_req: Request, res: Response) => {
   const redisReady = await RedisManager.getInstance().isReady();
   if (!redisReady) {
@@ -58,15 +69,16 @@ app.get("/ready", async (_req: Request, res: Response) => {
   res.json({ status: "ready", redis: true });
 });
 
+// Route-group rate limiters
 const authLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 60 });
 const tradeLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 300 });
 
-app.use('/api/v1/auth', authLimiter, AuthRouter);
-app.use('/api/v1/depth', DepthRouter);
-app.use('/api/v1/market', MarketRouter);
-app.use('/api/v1/orders', tradeLimiter, OrderRouter);
-app.use('/api/v1/balance', tradeLimiter, WalletRouter);
-
+// API v1 route registrations
+app.use("/api/v1/auth", authLimiter, AuthRouter);
+app.use("/api/v1/depth", DepthRouter);
+app.use("/api/v1/market", MarketRouter);
+app.use("/api/v1/orders", tradeLimiter, OrderRouter);
+app.use("/api/v1/balance", tradeLimiter, WalletRouter);
 
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);

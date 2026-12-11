@@ -5,7 +5,11 @@
   "main": "index.js",
   "type": "module",
   "scripts": {
-    "dev": "tsc -b && node ./dist/index.js"
+    "dev": "tsc -b && node ./dist/index.js",
+    "build": "tsc -b",
+    "check-types": "tsc --noEmit",
+    "lint": "eslint src --max-warnings 0",
+    "format": "prettier --write \"src/**/*.ts\""
   },
   "keywords": [],
   "author": "",
@@ -23,8 +27,10 @@
     "uuid": "^11.0.0"
   },
   "devDependencies": {
+    "@repo/eslint-config": "workspace:^",
     "@types/bcrypt": "^5.0.2",
     "@types/jsonwebtoken": "^9.0.2",
-    "@types/uuid": "^10.0.0"
+    "@types/uuid": "^10.0.0",
+    "eslint": "^9.39.1"
   }
 }

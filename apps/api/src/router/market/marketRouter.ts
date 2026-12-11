@@ -10,13 +10,20 @@ const intervalBuckets: Record<string, string> = {
   "1d": "1 day"
 };
 
+/**
+ * Returns OHLCV candlestick bars for a market using TimescaleDB aggregates with a Trade table fallback.
+ */
 MarketRouter.get("/:market/candles", async (req, res) => {
   const { market } = req.params;
   const interval = typeof req.query.interval === "string" ? req.query.interval : "1m";
   const limitValue = Number(req.query.limit ?? 240);
   const limit = Math.max(1, Math.min(500, Math.floor(limitValue)));
 
-  if (!/^[A-Z0-9]+_[A-Z0-9]+$/.test(market) || !(interval in intervalBuckets) || !Number.isFinite(limitValue)) {
+  if (
+    !/^[A-Z0-9]+_[A-Z0-9]+$/.test(market) ||
+    !(interval in intervalBuckets) ||
+    !Number.isFinite(limitValue)
+  ) {
     res.status(400).json({ success: false, message: "Invalid market, interval, or limit" });
     return;
   }
@@ -40,14 +47,16 @@ MarketRouter.get("/:market/candles", async (req, res) => {
     }
 
     if (!candles || candles.length === 0) {
-      candles = await prisma.$queryRaw<Array<{
-        time: Date;
-        open: number;
-        high: number;
-        low: number;
-        close: number;
-        volume: number;
-      }>>`
+      candles = await prisma.$queryRaw<
+        Array<{
+          time: Date;
+          open: number;
+          high: number;
+          low: number;
+          close: number;
+          volume: number;
+        }>
+      >`
         WITH binned_trades AS (
           SELECT
             date_bin(${bucket}::interval, "createdAt", TIMESTAMP '2000-01-01') AS bucket_time,
@@ -88,11 +97,18 @@ MarketRouter.get("/:market/candles", async (req, res) => {
   }
 });
 
+/**
+ * Returns the most recent executed trades for a given market.
+ */
 MarketRouter.get("/:market/trades", async (req, res) => {
   const { market } = req.params;
   const limitValue = Number(req.query.limit ?? 50);
   const limit = Math.max(1, Math.min(100, Math.floor(limitValue)));
-  if (typeof market !== "string" || !/^[A-Z0-9]+_[A-Z0-9]+$/.test(market) || !Number.isFinite(limitValue)) {
+  if (
+    typeof market !== "string" ||
+    !/^[A-Z0-9]+_[A-Z0-9]+$/.test(market) ||
+    !Number.isFinite(limitValue)
+  ) {
     res.status(400).json({ success: false, message: "Invalid market or limit" });
     return;
   }

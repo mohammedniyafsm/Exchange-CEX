@@ -1,4 +1,4 @@
-import { Router, type Request, type Response } from "express";
+import { Router, type Response } from "express";
 import type { Router as RouterType } from "express";
 import { prisma } from "@repo/db";
 import { authMiddleware, type AuthRequest } from "../../middleware/authMiddleware.js";
@@ -8,6 +8,9 @@ const OrderRouter: RouterType = Router();
 
 OrderRouter.use(authMiddleware);
 
+/**
+ * Lists up to 100 recent orders and their executed trades for the authenticated user.
+ */
 OrderRouter.get("/", async (req: AuthRequest, res: Response) => {
   try {
     const orders = await prisma.order.findMany({
@@ -29,13 +32,15 @@ OrderRouter.get("/", async (req: AuthRequest, res: Response) => {
     res.json({
       success: true,
       orders: orders.map((order) => {
-        const orderTrades = (order.side === "BUY" ? order.buyTrades : order.sellTrades).map((trade) => ({
-          id: trade.id,
-          tradeId: trade.tradeId,
-          price: Number(trade.price),
-          quantity: Number(trade.quantity),
-          createdAt: trade.createdAt
-        }));
+        const orderTrades = (order.side === "BUY" ? order.buyTrades : order.sellTrades).map(
+          (trade) => ({
+            id: trade.id,
+            tradeId: trade.tradeId,
+            price: Number(trade.price),
+            quantity: Number(trade.quantity),
+            createdAt: trade.createdAt
+          })
+        );
         return {
           id: order.id,
           userId: order.userId,
@@ -56,6 +61,9 @@ OrderRouter.get("/", async (req: AuthRequest, res: Response) => {
   }
 });
 
+/**
+ * Validates an incoming order payload and dispatches a CREATE_ORDER command to the engine.
+ */
 OrderRouter.post("/", async (req: AuthRequest, res: Response) => {
   try {
     const { market, side, quantity, price, orderType = "LIMIT" } = req.body ?? {};
@@ -72,12 +80,13 @@ OrderRouter.post("/", async (req: AuthRequest, res: Response) => {
     ) {
       res.status(400).json({
         success: false,
-        message: "A valid market, BUY/SELL side, orderType, positive quantity, and positive price (for non-market orders) are required"
+        message:
+          "A valid market, BUY/SELL side, orderType, positive quantity, and positive price (for non-market orders) are required"
       });
       return;
     }
 
-    const result = await RedisManager.getInstance().sendAndWait({
+    const result = (await RedisManager.getInstance().sendAndWait({
       type: "CREATE_ORDER",
       data: {
         userId: req.userId,
@@ -87,10 +96,16 @@ OrderRouter.post("/", async (req: AuthRequest, res: Response) => {
         quantity: Number(quantity),
         price: isMarket ? Number(price ?? 0) : Number(price)
       }
-    }) as { type?: string; payload?: { orderId?: string; executed?: number; fills?: unknown[]; message?: string } };
+    })) as {
+      type?: string;
+      payload?: { orderId?: string; executed?: number; fills?: unknown[]; message?: string };
+    };
 
     if (result.type !== "ORDER_PLACED" || !result.payload?.orderId) {
-      res.status(400).json({ success: false, message: result.payload?.message ?? "Order was rejected by the matching engine" });
+      res.status(400).json({
+        success: false,
+        message: result.payload?.message ?? "Order was rejected by the matching engine"
+      });
       return;
     }
 
@@ -104,6 +119,9 @@ OrderRouter.post("/", async (req: AuthRequest, res: Response) => {
   }
 });
 
+/**
+ * Resolves the target market for an order and dispatches a CANCEL_ORDER command to the engine.
+ */
 OrderRouter.delete("/:orderId", async (req: AuthRequest, res: Response) => {
   try {
     const orderId = req.params.orderId;
@@ -112,11 +130,12 @@ OrderRouter.delete("/:orderId", async (req: AuthRequest, res: Response) => {
       return;
     }
 
-    const requestedMarket = typeof req.query.market === "string"
-      ? req.query.market
-      : typeof req.body?.market === "string"
-        ? req.body.market
-        : undefined;
+    const requestedMarket =
+      typeof req.query.market === "string"
+        ? req.query.market
+        : typeof req.body?.market === "string"
+          ? req.body.market
+          : undefined;
 
     let targetMarket = requestedMarket;
     if (!targetMarket) {
@@ -134,12 +153,14 @@ OrderRouter.delete("/:orderId", async (req: AuthRequest, res: Response) => {
       targetMarket = order.market;
     }
 
-    const result = await RedisManager.getInstance().sendAndWait({
+    const result = (await RedisManager.getInstance().sendAndWait({
       type: "CANCEL_ORDER",
       data: { orderId, market: targetMarket, userId: req.userId }
-    }) as { type?: string; payload?: { orderId?: string; message?: string } };
+    })) as { type?: string; payload?: { orderId?: string; message?: string } };
     if (result.type !== "ORDER_CANCELLED" || result.payload?.orderId !== orderId) {
-      res.status(400).json({ success: false, message: result.payload?.message ?? "Unable to cancel order" });
+      res
+        .status(400)
+        .json({ success: false, message: result.payload?.message ?? "Unable to cancel order" });
       return;
     }
 
@@ -149,6 +170,5 @@ OrderRouter.delete("/:orderId", async (req: AuthRequest, res: Response) => {
     res.status(500).json({ success: false, message: "Unable to cancel order" });
   }
 });
-
 
 export default OrderRouter;

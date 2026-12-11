@@ -2,19 +2,25 @@ import type { Request, Response, NextFunction } from "express";
 import { prisma } from "@repo/db";
 import { authService } from "../router/auth/authService.js";
 
+/**
+ * Express Request extended with authenticated user metadata injected by `authMiddleware`.
+ */
 export interface AuthRequest extends Request {
   userId?: string;
   userEmail?: string;
 }
 
-export const authMiddleware = (
-  req: AuthRequest,
-  res: Response,
-  next: NextFunction
-): void => {
+/**
+ * Express middleware that enforces Bearer JWT authentication on protected routes.
+ */
+export const authMiddleware = (req: AuthRequest, res: Response, next: NextFunction): void => {
   void authenticate(req, res, next);
 };
 
+/**
+ * Validates the `Authorization: Bearer <token>` header, verifies the JWT signature,
+ * and confirms the referenced user still exists in PostgreSQL before calling `next()`.
+ */
 async function authenticate(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
     const authHeader = req.headers.authorization;
@@ -42,6 +48,7 @@ async function authenticate(req: AuthRequest, res: Response, next: NextFunction)
       where: { id: decoded.id },
       select: { id: true, email: true }
     });
+
     if (!user || user.email !== decoded.email) {
       res.status(401).json({
         success: false,
